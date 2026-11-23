@@ -1,0 +1,760 @@
+use crate::parse::{
+    detect_sea_orm_field, entity_parent_module, parse_field_mvc_attrs, singularize, to_pascal_case,
+    value_kind_for_type, MvcArgs, RelationKind, RouteSpec,
+};
+use proc_macro2::TokenStream;
+use quote::{format_ident, quote};
+use syn::{Expr, Fields, ItemStruct, LitStr, Path, Result};
+
+fn qualify_path(path: &Path) -> TokenStream {
+    let first = path
+        .segments
+        .first()
+        .map(|segment| segment.ident.to_string());
+    if path.leading_colon.is_some() || matches!(first.as_deref(), Some("crate" | "self" | "super"))
+    {
+        return quote!(#path);
+    }
+    quote!(super::#path)
+}
+
+fn qualify_check(expr: &Expr) -> TokenStream {
+    if let Expr::Path(path_expr) = expr {
+        if path_expr.qself.is_none() {
+            return qualify_path(&path_expr.path);
+        }
+    }
+    quote!(#expr)
+}
+
+fn target_primary_key_type(target_entity: &syn::Type) -> TokenStream {
+    quote! {
+        <<#target_entity as ::mvc::sea_orm::EntityTrait>::PrimaryKey as ::mvc::sea_orm::PrimaryKeyTrait>::ValueType
+    }
+}
+
+pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Result<TokenStream> {
+    if !item_struct.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &item_struct.generics,
+            "`#[mvc]` ne prend pas en charge les structs génériques",
+        ));
+    }
+
+    let mut table_name = String::from("items");
+    for attr in &item_struct.attrs {
+        if attr.path().is_ident("sea_orm") {
+            let _ = attr.parse_nested_meta(|nested| {
+                if nested.path.is_ident("table_name") {
+                    table_name = nested.value()?.parse::<LitStr>()?.value();
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let singular_resource = singularize(&table_name);
+    let model_prefix = to_pascal_case(&singular_resource);
+    let prefix = args
+        .prefix
+        .take()
+        .unwrap_or_else(|| format!("/{table_name}"));
+    let api_prefix = args
+        .api_prefix
+        .take()
+        .unwrap_or_else(|| format!("/api/{table_name}"));
+
+    let mut pk_ident = format_ident!("id");
+    let mut pk_ty: syn::Type = syn::parse_str("i32")?;
+    let mut field_tags = Vec::new();
+    let mut field_meta_impls = Vec::new();
+    let mut relation_helpers = Vec::new();
+    let mut labeled_field = None;
+    let mut has_many_fields = Vec::new();
+
+    let fields = match &mut item_struct.fields {
+        Fields::Named(named) => &mut named.named,
+        _ => {
+            return Err(syn::Error::new_spanned(
+                &item_struct,
+                "`#[mvc]` requiert une struct avec des champs nommés",
+            ));
+        }
+    };
+
+    let mut field_types = ::std::collections::HashMap::new();
+    for field in fields.iter() {
+        if let Some(ident) = &field.ident {
+            field_types.insert(ident.to_string(), field.ty.clone());
+        }
+    }
+
+    for field in fields.iter_mut() {
+        let field_ident = field.ident.clone().unwrap();
+        let field_type = field.ty.clone();
+        let mvc_meta = parse_field_mvc_attrs(field)?;
+        let (is_primary_key, relation) = detect_sea_orm_field(field);
+
+        if is_primary_key {
+            pk_ident = field_ident.clone();
+            pk_ty = field_type.clone();
+        }
+
+        if mvc_meta.label.is_some() && relation.is_none() {
+            labeled_field = Some(field_ident.clone());
+        }
+
+        field_tags.push(quote! {
+            #[allow(non_camel_case_types)]
+            pub struct #field_ident;
+        });
+
+        match relation {
+            None => {
+                field_meta_impls.push(quote! {
+                    impl ::mvc::MvcFieldMeta<__mvc_fields::#field_ident> for Entity {
+                        type Value = #field_type;
+                    }
+                });
+            }
+            Some(RelationKind::BelongsTo {
+                target_entity,
+                from_col,
+            }) => {
+                let target_module = entity_parent_module(&target_entity).ok_or_else(|| {
+                    syn::Error::new_spanned(&target_entity, "Chemin d'entité cible invalide")
+                })?;
+                let fk_ident = format_ident!("{from_col}");
+                let label_column = format_ident!(
+                    "{}",
+                    to_pascal_case(mvc_meta.label.as_deref().unwrap_or("id"))
+                );
+                let label_field = format_ident!("{}", mvc_meta.label.as_deref().unwrap_or("id"));
+                let load_single_fn = format_ident!("load_rel_{}", field_ident);
+                let batch_load_fn = format_ident!("batch_load_rel_{}", field_ident);
+                let build_combo_fn = format_ident!("build_combo_{}", field_ident);
+                let target_pk_ty = target_primary_key_type(&target_entity);
+                let combo_value_kind = mvc_meta.value_kind.clone().unwrap_or_else(|| {
+                    field_types
+                        .get(&from_col)
+                        .map(|ty| value_kind_for_type(ty).to_owned())
+                        .unwrap_or_else(|| "int".to_owned())
+                });
+
+                field_meta_impls.push(quote! {
+                    impl ::mvc::MvcFieldMeta<__mvc_fields::#field_ident> for Entity {
+                        type Value = #target_module::Model;
+                    }
+                });
+
+                relation_helpers.push(quote! {
+                    impl Entity {
+                        pub async fn #load_single_fn(
+                            db: &::mvc::sea_orm::DatabaseConnection,
+                            model: &Model,
+                        ) -> Result<#target_module::Model, ::mvc::ApiError> {
+                            use ::mvc::sea_orm::EntityTrait;
+                            #target_entity::find_by_id(model.#fk_ident.clone())
+                                .one(db)
+                                .await?
+                                .ok_or_else(|| ::mvc::ApiError::NotFound(format!(
+                                    "Relation {} introuvable",
+                                    stringify!(#field_ident)
+                                )))
+                        }
+
+                        pub async fn #batch_load_fn(
+                            db: &::mvc::sea_orm::DatabaseConnection,
+                            models: &[Model],
+                        ) -> Result<::std::collections::HashMap<#target_pk_ty, #target_module::Model>, ::mvc::ApiError> {
+                            use ::mvc::sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+                            let ids: Vec<_> = models.iter().map(|model| model.#fk_ident.clone()).collect();
+                            let related = #target_entity::find()
+                                .filter(#target_module::Column::Id.is_in(ids))
+                                .all(db)
+                                .await?;
+                            Ok(related.into_iter().map(|related| {
+                                let id = related.id.clone();
+                                (id, related)
+                            }).collect())
+                        }
+
+                        pub async fn #build_combo_fn(
+                            db: &::mvc::sea_orm::DatabaseConnection,
+                            current_fk: #target_pk_ty,
+                        ) -> Result<::mvc::ComboSelect<#target_pk_ty>, ::mvc::ApiError> {
+                            use ::mvc::sea_orm::{EntityTrait, QueryOrder};
+                            let rows = #target_entity::find()
+                                .order_by_asc(#target_module::Column::#label_column)
+                                .all(db)
+                                .await?;
+                            let options = rows
+                                .into_iter()
+                                .map(|row| ::mvc::SelectOption {
+                                    selected: row.id == current_fk,
+                                    value: row.id,
+                                    label: row.#label_field.to_string(),
+                                })
+                                .collect();
+                            Ok(::mvc::ComboSelect::new(
+                                #from_col,
+                                #combo_value_kind,
+                                current_fk,
+                                options,
+                            ))
+                        }
+                    }
+                });
+            }
+            Some(RelationKind::HasMany {
+                target_entity,
+                via_module,
+            }) => {
+                let target_module = entity_parent_module(&target_entity).ok_or_else(|| {
+                    syn::Error::new_spanned(&target_entity, "Chemin d'entité cible invalide")
+                })?;
+                let via_module = format_ident!(
+                    "{}",
+                    via_module.unwrap_or_else(|| {
+                        format!(
+                            "{}_{}",
+                            singular_resource,
+                            singularize(&field_ident.to_string())
+                        )
+                    })
+                );
+                let via_from_col = format_ident!(
+                    "{}",
+                    mvc_meta
+                        .via_from
+                        .unwrap_or_else(|| format!("{}_id", singular_resource))
+                );
+                let via_to_col = format_ident!(
+                    "{}",
+                    mvc_meta
+                        .via_to
+                        .unwrap_or_else(|| format!("{}_id", singularize(&field_ident.to_string())))
+                );
+                let via_from_column =
+                    format_ident!("{}", to_pascal_case(&via_from_col.to_string()));
+                let label_column = format_ident!(
+                    "{}",
+                    to_pascal_case(mvc_meta.label.as_deref().unwrap_or("id"))
+                );
+                let label_field = format_ident!("{}", mvc_meta.label.as_deref().unwrap_or("id"));
+                let page_size = mvc_meta.page_size.unwrap_or(20).max(1);
+                let field_name = field_ident.to_string();
+                let load_single_fn = format_ident!("load_rel_{}", field_ident);
+                let batch_load_fn = format_ident!("batch_load_rel_{}", field_ident);
+                let build_paginated_fn = format_ident!("build_paginated_{}", field_ident);
+                let sync_rel_fn = format_ident!("sync_rel_{}", field_ident);
+                let target_pk_ty = target_primary_key_type(&target_entity);
+                let multi_value_kind = mvc_meta
+                    .value_kind
+                    .clone()
+                    .unwrap_or_else(|| "int".to_owned());
+
+                has_many_fields.push((field_ident.clone(), build_paginated_fn.clone()));
+                field_meta_impls.push(quote! {
+                    impl ::mvc::MvcFieldMeta<__mvc_fields::#field_ident> for Entity {
+                        type Value = Vec<#target_module::Model>;
+                    }
+                });
+
+                relation_helpers.push(quote! {
+                    impl Entity {
+                        pub async fn #load_single_fn(
+                            db: &::mvc::sea_orm::DatabaseConnection,
+                            model: &Model,
+                        ) -> Result<Vec<#target_module::Model>, ::mvc::ApiError> {
+                            use ::mvc::sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+                            let pivots = super::#via_module::Entity::find()
+                                .filter(super::#via_module::Column::#via_from_column.eq(model.#pk_ident.clone()))
+                                .all(db)
+                                .await?;
+                            let target_ids: Vec<_> = pivots.into_iter().map(|pivot| pivot.#via_to_col).collect();
+                            if target_ids.is_empty() {
+                                return Ok(Vec::new());
+                            }
+                            Ok(#target_entity::find()
+                                .filter(#target_module::Column::Id.is_in(target_ids))
+                                .all(db)
+                                .await?)
+                        }
+
+                        pub async fn #batch_load_fn(
+                            db: &::mvc::sea_orm::DatabaseConnection,
+                            models: &[Model],
+                        ) -> Result<::std::collections::HashMap<#pk_ty, Vec<#target_module::Model>>, ::mvc::ApiError> {
+                            use ::mvc::sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+                            let model_ids: Vec<_> = models.iter().map(|model| model.#pk_ident.clone()).collect();
+                            let pivots = super::#via_module::Entity::find()
+                                .filter(super::#via_module::Column::#via_from_column.is_in(model_ids))
+                                .all(db)
+                                .await?;
+                            let target_ids: Vec<_> = pivots.iter().map(|pivot| pivot.#via_to_col.clone()).collect();
+                            let targets: ::std::collections::HashMap<_, _> = #target_entity::find()
+                                .filter(#target_module::Column::Id.is_in(target_ids))
+                                .all(db)
+                                .await?
+                                .into_iter()
+                                .map(|target| {
+                                    let id = target.id.clone();
+                                    (id, target)
+                                })
+                                .collect();
+                            let mut grouped: ::std::collections::HashMap<#pk_ty, Vec<#target_module::Model>> =
+                                ::std::collections::HashMap::new();
+                            for pivot in pivots {
+                                if let Some(target) = targets.get(&pivot.#via_to_col) {
+                                    grouped.entry(pivot.#via_from_col).or_default().push(target.clone());
+                                }
+                            }
+                            Ok(grouped)
+                        }
+
+                        pub async fn #build_paginated_fn(
+                            db: &::mvc::sea_orm::DatabaseConnection,
+                            model_id: #pk_ty,
+                            page: u64,
+                        ) -> Result<::mvc::MultiPaginatedSelect<#target_pk_ty>, ::mvc::ApiError> {
+                            use ::mvc::sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
+                            let current_page = page.max(1);
+                            let selected_ids: Vec<_> = super::#via_module::Entity::find()
+                                .filter(super::#via_module::Column::#via_from_column.eq(model_id.clone()))
+                                .all(db)
+                                .await?
+                                .into_iter()
+                                .map(|pivot| pivot.#via_to_col)
+                                .collect();
+                            let paginator = #target_entity::find()
+                                .order_by_asc(#target_module::Column::#label_column)
+                                .paginate(db, #page_size);
+                            let total_count = paginator.num_items().await?;
+                            let rows = paginator.fetch_page(current_page - 1).await?;
+                            let items = rows
+                                .into_iter()
+                                .map(|row| ::mvc::SelectOption {
+                                    selected: selected_ids.contains(&row.id),
+                                    value: row.id,
+                                    label: row.#label_field.to_string(),
+                                })
+                                .collect();
+                            let lookup_url = format!("{}/{}/edit/lookup/{}", #prefix, model_id, #field_name);
+                            Ok(::mvc::MultiPaginatedSelect::new(
+                                #field_name,
+                                #multi_value_kind,
+                                lookup_url,
+                                current_page,
+                                #page_size,
+                                total_count,
+                                selected_ids,
+                                items,
+                            ))
+                        }
+
+                        pub async fn #sync_rel_fn<C: ::mvc::sea_orm::ConnectionTrait>(
+                            db: &C,
+                            model_id: #pk_ty,
+                            target_ids: &[#target_pk_ty],
+                        ) -> Result<(), ::mvc::ApiError> {
+                            use ::mvc::sea_orm::{ActiveValue, ColumnTrait, EntityTrait, QueryFilter};
+                            super::#via_module::Entity::delete_many()
+                                .filter(super::#via_module::Column::#via_from_column.eq(model_id.clone()))
+                                .exec(db)
+                                .await?;
+                            for target_id in target_ids.iter().cloned() {
+                                let pivot = super::#via_module::ActiveModel {
+                                    #via_from_col: ActiveValue::Set(model_id.clone()),
+                                    #via_to_col: ActiveValue::Set(target_id),
+                                };
+                                super::#via_module::Entity::insert(pivot).exec(db).await?;
+                            }
+                            Ok(())
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    let mut static_assertions = Vec::new();
+    for editor in &args.editors {
+        let editor_type = if editor.name == "default" {
+            format_ident!("{}Editor", model_prefix)
+        } else {
+            format_ident!(
+                "{}{}Editor",
+                model_prefix,
+                to_pascal_case(&editor.name.to_string())
+            )
+        };
+        static_assertions.push(quote! {
+            const _: fn() = || {
+                fn assert_editor<T: ::mvc::MvcEditor<Entity>>() {}
+                assert_editor::<#editor_type>();
+            };
+        });
+        if let Some(fields) = &editor.fields {
+            for field in fields {
+                static_assertions.push(quote! {
+                    const _: fn() = || {
+                        fn assert_editor_field<T: HasEditorField<__mvc_fields::#field>>() {}
+                        assert_editor_field::<#editor_type>();
+                    };
+                });
+            }
+        }
+    }
+    let mut list_view_names = ::std::collections::HashSet::new();
+    let mut detail_view_names = ::std::collections::HashSet::new();
+    for route in &args.routes {
+        match route {
+            RouteSpec::List { view } => {
+                list_view_names.insert(view.to_string());
+            }
+            RouteSpec::Show { view } => {
+                detail_view_names.insert(view.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    for view in &args.views {
+        let view_type = format_ident!(
+            "{}{}View",
+            model_prefix,
+            to_pascal_case(&view.name.to_string())
+        );
+        let view_name = view.name.to_string();
+        let is_list_view = list_view_names.contains(&view_name);
+        let is_detail_view = detail_view_names.contains(&view_name);
+
+        if is_list_view {
+            static_assertions.push(quote! {
+                const _: fn() = || {
+                    fn assert_list_view<T: ::mvc::MvcListView<Entity>>() {}
+                    assert_list_view::<#view_type>();
+                };
+            });
+        }
+        if is_detail_view || !is_list_view {
+            static_assertions.push(quote! {
+                const _: fn() = || {
+                    fn assert_view<T: ::mvc::MvcViewDetail<Entity>>() {}
+                    assert_view::<#view_type>();
+                };
+            });
+        }
+        if !is_list_view {
+            if let Some(fields) = &view.fields {
+                for field in fields {
+                    static_assertions.push(quote! {
+                        const _: fn() = || {
+                            fn assert_view_field<T: HasViewField<__mvc_fields::#field>>() {}
+                            assert_view_field::<#view_type>();
+                        };
+                    });
+                }
+            }
+        }
+    }
+
+    let mut frontend_handlers = Vec::new();
+    let mut frontend_route_idents = Vec::new();
+    let mut api_handlers = Vec::new();
+    let mut api_route_idents = Vec::new();
+    let mut registered_lookup_fields = ::std::collections::HashSet::new();
+    let default_detail_view = format_ident!("{}DetailView", model_prefix);
+
+    for (route_index, route) in args.routes.iter().enumerate() {
+        match route {
+            RouteSpec::List { view } => {
+                let view_type =
+                    format_ident!("{}{}View", model_prefix, to_pascal_case(&view.to_string()));
+                frontend_route_idents.push(format_ident!("list_html"));
+                api_route_idents.push(format_ident!("list_json"));
+                frontend_handlers.push(quote! {
+                    #[get("/?<page>&<per_page>")]
+                    pub async fn list_html(
+                        db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        page: Option<u64>,
+                        per_page: Option<u64>,
+                    ) -> Result<::mvc::rocket::response::content::RawHtml<String>, ::mvc::HtmlError> {
+                        let template = <super::#view_type as ::mvc::MvcListView<super::Entity>>::load_list_view(
+                            db.inner(),
+                            page.unwrap_or(1),
+                            per_page.unwrap_or(20),
+                        ).await?;
+                        ::mvc::HtmlError::render(template)
+                    }
+                });
+                api_handlers.push(quote! {
+                    #[get("/?<page>&<per_page>")]
+                    pub async fn list_json(
+                        db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        page: Option<u64>,
+                        per_page: Option<u64>,
+                    ) -> Result<::mvc::rocket::serde::json::Json<::mvc::Page<<super::#view_type as ::mvc::MvcListView<super::Entity>>::Row>>, ::mvc::ApiError> {
+                        let result = <<super::#view_type as ::mvc::MvcListView<super::Entity>>::Row as ::mvc::MvcViewList<super::Entity>>::load_page(
+                            db.inner(),
+                            page.unwrap_or(1),
+                            per_page.unwrap_or(20),
+                        ).await?;
+                        Ok(::mvc::rocket::serde::json::Json(result))
+                    }
+                });
+            }
+            RouteSpec::Show { view } => {
+                let view_type =
+                    format_ident!("{}{}View", model_prefix, to_pascal_case(&view.to_string()));
+                frontend_route_idents.push(format_ident!("show_html"));
+                api_route_idents.push(format_ident!("show_json"));
+                frontend_handlers.push(quote! {
+                    #[get("/<id>")]
+                    pub async fn show_html(
+                        db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        id: MvcPrimaryKey,
+                    ) -> Result<::mvc::rocket::response::content::RawHtml<String>, ::mvc::HtmlError> {
+                        let view = <super::#view_type as ::mvc::MvcViewDetail<super::Entity>>::load_detail(
+                            db.inner(),
+                            id,
+                        ).await?;
+                        ::mvc::HtmlError::render(view)
+                    }
+                });
+                api_handlers.push(quote! {
+                    #[get("/<id>")]
+                    pub async fn show_json(
+                        db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        id: MvcPrimaryKey,
+                    ) -> Result<::mvc::rocket::serde::json::Json<super::#view_type>, ::mvc::ApiError> {
+                        let result = <super::#view_type as ::mvc::MvcViewDetail<super::Entity>>::load_detail(
+                            db.inner(),
+                            id,
+                        ).await?;
+                        Ok(::mvc::rocket::serde::json::Json(result))
+                    }
+                });
+            }
+            RouteSpec::Create { dto, check } => {
+                let check = qualify_check(check);
+                api_route_idents.push(format_ident!("create_json"));
+                api_handlers.push(quote! {
+                    #[post("/", data = "<dto>")]
+                    pub async fn create_json(
+                        db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        dto: ::mvc::rocket::serde::json::Json<super::#dto>,
+                    ) -> Result<::mvc::rocket::serde::json::Json<super::#default_detail_view>, ::mvc::ApiError> {
+                        let inner = dto.into_inner();
+                        (#check)(&inner, db.inner()).await?;
+                        let new_id = <super::#dto as ::mvc::MvcCreate<super::Entity>>::insert(
+                            inner,
+                            db.inner(),
+                        ).await?;
+                        let created = <super::#default_detail_view as ::mvc::MvcViewDetail<super::Entity>>::load_detail(
+                            db.inner(),
+                            new_id,
+                        ).await?;
+                        Ok(::mvc::rocket::serde::json::Json(created))
+                    }
+                });
+            }
+            RouteSpec::Edit { editor, check } => {
+                let check = qualify_check(check);
+                let is_default = editor == "default";
+                let editor_type = if is_default {
+                    format_ident!("{}Editor", model_prefix)
+                } else {
+                    format_ident!(
+                        "{}{}Editor",
+                        model_prefix,
+                        to_pascal_case(&editor.to_string())
+                    )
+                };
+                let get_fn = format_ident!("get_edit_{}", editor);
+                let post_fn = format_ident!("post_edit_{}", editor);
+                let path = if is_default {
+                    "/<id>/edit".to_owned()
+                } else {
+                    format!("/<id>/edit/{editor}")
+                };
+                frontend_route_idents.push(get_fn.clone());
+                api_route_idents.push(post_fn.clone());
+                frontend_handlers.push(quote! {
+                    #[get(#path)]
+                    pub async fn #get_fn(
+                        db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        id: MvcPrimaryKey,
+                    ) -> Result<::mvc::rocket::response::content::RawHtml<String>, ::mvc::HtmlError> {
+                        let editor = <super::#editor_type as ::mvc::MvcEditor<super::Entity>>::load_editor(
+                            db.inner(),
+                            id,
+                        ).await?;
+                        ::mvc::HtmlError::render(editor)
+                    }
+                });
+                api_handlers.push(quote! {
+                    #[post(#path, data = "<dto>")]
+                    pub async fn #post_fn(
+                        db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        id: MvcPrimaryKey,
+                        dto: ::mvc::rocket::serde::json::Json<<super::#editor_type as ::mvc::MvcEditor<super::Entity>>::Dto>,
+                    ) -> Result<::mvc::rocket::serde::json::Json<super::#default_detail_view>, ::mvc::ApiError> {
+                        let inner = dto.into_inner();
+                        (#check)(&inner, db.inner()).await?;
+                        <<super::#editor_type as ::mvc::MvcEditor<super::Entity>>::Dto as ::mvc::MvcPatch<super::Entity>>::apply(
+                            inner,
+                            db.inner(),
+                            id.clone(),
+                        ).await?;
+                        let updated = <super::#default_detail_view as ::mvc::MvcViewDetail<super::Entity>>::load_detail(
+                            db.inner(),
+                            id,
+                        ).await?;
+                        Ok(::mvc::rocket::serde::json::Json(updated))
+                    }
+                });
+
+                for (field_ident, build_fn) in &has_many_fields {
+                    if !registered_lookup_fields.insert(field_ident.to_string()) {
+                        continue;
+                    }
+                    let lookup_fn = format_ident!("get_edit_{}_lookup_{}", editor, field_ident);
+                    let lookup_path = format!("/<id>/edit/lookup/{field_ident}?<page>");
+                    frontend_route_idents.push(lookup_fn.clone());
+                    frontend_handlers.push(quote! {
+                        #[get(#lookup_path)]
+                        pub async fn #lookup_fn(
+                            db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                            id: MvcPrimaryKey,
+                            page: Option<u64>,
+                        ) -> Result<::mvc::rocket::response::content::RawHtml<String>, ::mvc::HtmlError> {
+                            let select = super::Entity::#build_fn(db.inner(), id, page.unwrap_or(1))
+                                .await?;
+                            ::mvc::HtmlError::render(select)
+                        }
+                    });
+                }
+            }
+            RouteSpec::Custom { path, page } => {
+                let page_type = qualify_path(page);
+                let handler_fn = format_ident!("custom_{}_html", route_index);
+                frontend_route_idents.push(handler_fn.clone());
+                frontend_handlers.push(quote! {
+                    #[get(#path)]
+                    pub async fn #handler_fn(
+                        db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        id: MvcPrimaryKey,
+                    ) -> Result<::mvc::rocket::response::content::RawHtml<String>, ::mvc::HtmlError> {
+                        let page = <#page_type as ::mvc::MvcCustomPage<super::Entity>>::load_page(
+                            db.inner(),
+                            id,
+                        ).await?;
+                        ::mvc::HtmlError::render(page)
+                    }
+                });
+            }
+        }
+    }
+
+    let labeled_impl = if let Some(label_field) = labeled_field {
+        quote! {
+            impl ::mvc::MvcLabeledModel for Model {
+                type Id = #pk_ty;
+
+                fn mvc_id(&self) -> Self::Id {
+                    self.#pk_ident.clone()
+                }
+
+                fn mvc_label(&self) -> String {
+                    self.#label_field.to_string()
+                }
+            }
+
+            impl From<Model> for ::mvc::RelationBadge<#pk_ty> {
+                fn from(model: Model) -> Self {
+                    Self {
+                        id: model.#pk_ident.clone(),
+                        label: model.#label_field.to_string(),
+                    }
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
+
+    let route_bundle_submit = if !args.routes.is_empty() {
+        quote! {
+            pub mod __mvc_routes {
+                use ::mvc::rocket::{get, post, routes};
+                pub type MvcPrimaryKey = <super::Entity as ::mvc::MvcEntity>::PrimaryKeyType;
+
+                #(#frontend_handlers)*
+                #(#api_handlers)*
+
+                pub fn frontend_routes() -> Vec<::mvc::rocket::Route> {
+                    routes![#(#frontend_route_idents),*]
+                }
+
+                pub fn api_routes() -> Vec<::mvc::rocket::Route> {
+                    routes![#(#api_route_idents),*]
+                }
+            }
+
+            ::mvc::inventory::submit! {
+                ::mvc::RouteBundle {
+                    frontend_base: #prefix,
+                    frontend_routes: __mvc_routes::frontend_routes,
+                    api_base: #api_prefix,
+                    api_routes: __mvc_routes::api_routes,
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
+
+    Ok(quote! {
+        #item_struct
+
+        pub mod __mvc_fields {
+            #(#field_tags)*
+        }
+
+        pub trait HasViewField<Field> {}
+        pub trait HasEditorField<Field> {}
+
+        #[::mvc::async_trait]
+        impl ::mvc::MvcEntity for Entity {
+            type PrimaryKeyType = #pk_ty;
+            const PREFIX: &'static str = #prefix;
+            const API_PREFIX: &'static str = #api_prefix;
+
+            async fn assert_exists(
+                db: &::mvc::sea_orm::DatabaseConnection,
+                id: Self::PrimaryKeyType,
+            ) -> Result<(), ::mvc::ValidationErrors> {
+                use ::mvc::sea_orm::EntityTrait;
+                match Self::find_by_id(id).one(db).await {
+                    Ok(Some(_)) => Ok(()),
+                    Ok(None) => Err(::mvc::ValidationErrors::single(
+                        stringify!(#pk_ident),
+                        "Entité référencée introuvable",
+                    )),
+                    Err(_) => Err(::mvc::ValidationErrors::single(
+                        stringify!(#pk_ident),
+                        "Vérification de l'entité impossible",
+                    )),
+                }
+            }
+        }
+
+        #(#field_meta_impls)*
+        #(#relation_helpers)*
+        #labeled_impl
+        #(#static_assertions)*
+        #route_bundle_submit
+    })
+}

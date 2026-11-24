@@ -162,7 +162,7 @@ fn editable_input_escapes_untrusted_content() {
     );
     let rendered = input.render().unwrap();
 
-    assert!(rendered.contains("&lt;script&gt;"));
+    assert!(rendered.contains("&#60;script&#62;"));
     assert!(!rendered.contains("<script>"));
 }
 

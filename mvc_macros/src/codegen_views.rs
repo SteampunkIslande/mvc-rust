@@ -203,19 +203,35 @@ pub fn expand_mvc_view(input: DeriveInput) -> Result<TokenStream> {
         }
 
         impl ::mvc::askama::Template for #list_wrapper_ident {
-            const EXTENSION: Option<&'static str> = Some("html");
             const SIZE_HINT: usize = 0;
-            const MIME_TYPE: &'static str = "text/html; charset=utf-8";
 
             fn render_into(
                 &self,
-                writer: &mut (impl ::std::fmt::Write + ?Sized),
+                writer: &mut dyn ::std::fmt::Write,
             ) -> ::mvc::askama::Result<()> {
                 let json = ::mvc::serde_json::to_string_pretty(&self.page)
-                    .map_err(|_| ::mvc::askama::Error::Fmt(::std::fmt::Error))?;
+                    .map_err(|_| ::mvc::askama::Error::Fmt)?;
                 let escaped = ::mvc::error::escape_html(&json);
                 write!(writer, "<pre class=\"mvc-list-fallback\">{}</pre>", escaped)?;
                 Ok(())
+            }
+
+            fn render_into_with_values(
+                &self,
+                writer: &mut dyn ::std::fmt::Write,
+                _values: &dyn ::mvc::askama::Values,
+            ) -> ::mvc::askama::Result<()> {
+                self.render_into(writer)
+            }
+        }
+
+        impl ::mvc::askama::FastWritable for #list_wrapper_ident {
+            fn write_into(
+                &self,
+                dest: &mut dyn ::std::fmt::Write,
+                values: &dyn ::mvc::askama::Values,
+            ) -> ::mvc::askama::Result<()> {
+                self.render_into_with_values(dest, values)
             }
         }
 

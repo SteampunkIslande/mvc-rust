@@ -1,0 +1,367 @@
+# MVC
+
+A convention-over-configuration CRUD framework for Rust web applications, built on [Rocket](https://rocket.rs), [SeaORM](https://www.sea-ql.org/SeaORM/), and [Askama](https://askama.readthedocs.io/).
+
+You describe an entity once and the framework generates the rest: typed HTML and JSON routes, paginated list and detail views, create DTOs, edit forms, relationship loaders, validation hooks, and partial-update (patch) semantics. The guiding principle is that **compilation is the linter**: if the code builds, the project's conventions are satisfied.
+
+## Why
+
+Adding a feature to a web UI usually means remembering every place it has to be wired up: the model, the route, the list view, the detail view, the create form, the edit form, the validation, the JSON endpoint, the relationship loading, the pivot-table sync. Miss one and you have a half-finished feature that compiles but misbehaves.
+
+This framework makes those consequences inseparable from the feature. A single annotation on a SeaORM model generates the routes, views, and forms, and compile-time assertions verify that every declared view, editor, and field actually exists and implements the right trait. You cannot ship a model change that leaves its routes, views, or editors behind: the build fails first.
+
+## How it works
+
+The pipeline has four stages:
+
+1. **Entity annotation.** `#[mvc(...)]` on a SeaORM `Model` reads the table name, fields, primary key, and `sea_orm` relations, then emits the `MvcEntity` impl, route prefixes, field metadata, relationship helpers, Rocket handlers, and a discovered route bundle.
+2. **View/editor derives.** `MvcView`, `MvcListView`, `MvcEditor`, and `MvcCreateDto` generate the read and write layers against that entity, including batched relation loading and transactional writes.
+3. **Route registration.** Each generated bundle is submitted to [`inventory`](https://docs.rs/inventory), so `mount_all` mounts every entity's routes without manual wiring.
+4. **Compile-time checks.** The `#[mvc(...)]` expansion emits static assertions that the named editors and views exist, implement the expected traits, and cover the fields they claim.
+
+## Quick start
+
+```rust
+use mvc::askama::Template;
+use mvc::prelude::*;
+use mvc::sea_orm::entity::prelude::*;
+use mvc::sea_orm::DatabaseConnection;
+use mvc::serde::{Deserialize, Serialize};
+
+#[mvc(
+    prefix = "/articles",
+    api_prefix = "/api/articles",
+    editors(default(fields = [title])),
+    views(detail(fields = [id, title]), row(fields = [id, title]), list),
+    routes(
+        list(view = list),
+        show(view = detail),
+        create(dto = CreateArticleDto, check = validate_create),
+        edit(editor = default, check = validate_edit),
+        custom(path = "/<id>/review", page = ArticleReviewPage),
+    )
+)]
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+#[sea_orm(table_name = "articles")]
+pub struct Model {
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub id: u32,
+    pub title: String,
+}
+
+#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+pub enum Relation {}
+
+impl ActiveModelBehavior for ActiveModel {}
+
+#[derive(Template)]
+#[template(source = "{{ id }}", ext = "html")]
+pub struct ArticleReviewPage {
+    pub id: u32,
+}
+
+#[async_trait]
+impl MvcCustomPage<Entity> for ArticleReviewPage {
+    async fn load_page(
+        _db: &DatabaseConnection,
+        id: <Entity as MvcEntity>::PrimaryKeyType,
+    ) -> Result<Self, HtmlError> {
+        Ok(Self { id })
+    }
+}
+
+#[derive(Debug, Serialize, MvcView, Template)]
+#[template(source = "{{ title }}", ext = "html")]
+#[mvc_view(model = Model)]
+pub struct ArticleDetailView {
+    pub id: u32,
+    pub title: String,
+}
+
+#[derive(Debug, Serialize, MvcView, Template)]
+#[template(source = "{{ title }}", ext = "html")]
+#[mvc_view(model = Model)]
+pub struct ArticleRowView {
+    pub id: u32,
+    pub title: String,
+}
+
+#[derive(Serialize, MvcListView, Template)]
+#[template(source = "{{ page.total_items }}", ext = "html")]
+#[mvc_list(model = Model, row = ArticleRowView)]
+pub struct ArticleListView {
+    pub page: Page<ArticleRowView>,
+}
+
+#[derive(MvcEditor, Template)]
+#[template(source = "{{ title.name }}", ext = "html")]
+#[mvc_editor(model = Model)]
+pub struct ArticleEditor {
+    pub id: u32,
+    pub title: Editable<String>,
+}
+
+#[derive(Deserialize, MvcCreateDto)]
+#[mvc_create(model = Model)]
+pub struct CreateArticleDto {
+    pub title: String,
+}
+
+#[async_trait]
+impl MvcDtoCheck<DatabaseConnection> for CreateArticleDto {
+    async fn check(&self, _db: &DatabaseConnection) -> Result<(), ValidationErrors> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl MvcDtoCheck<DatabaseConnection> for ArticleEditorDto {
+    async fn check(&self, _db: &DatabaseConnection) -> Result<(), ValidationErrors> {
+        Ok(())
+    }
+}
+
+async fn validate_create(
+    _dto: &CreateArticleDto,
+    _db: &DatabaseConnection,
+) -> Result<(), ValidationErrors> {
+    Ok(())
+}
+
+async fn validate_edit(
+    _dto: &ArticleEditorDto,
+    _db: &DatabaseConnection,
+) -> Result<(), ValidationErrors> {
+    Ok(())
+}
+```
+
+Then mount the discovered routes in your Rocket application. `mount_all` walks the `inventory` of route bundles and mounts each pair of HTML/JSON routes:
+
+```rust
+#[rocket::launch]
+fn rocket() -> _ {
+    let db: mvc::sea_orm::DatabaseConnection = /* connect to your database */;
+    let rocket = rocket::build().manage(db);
+    mvc::mount_all(rocket)
+}
+```
+
+## The `#[mvc]` attribute
+
+Applied to a struct with named fields (normally a SeaORM `Model`). It splits work across `editors`, `views`, and `routes`.
+
+| Parameter      | Meaning                                                    | Default             |
+| -------------- | ---------------------------------------------------------- | ------------------- |
+| `prefix`       | Base path for the HTML (frontend) routes                   | `/<table_name>`     |
+| `api_prefix`   | Base path for the JSON (API) routes                        | `/api/<table_name>` |
+| `editors(...)` | Editors you claim to provide, with optional field coverage | none                |
+| `views(...)`   | Views you claim to provide, with optional field coverage   | none                |
+| `routes(...)`  | Routes to generate and wire                                | none                |
+
+### Editors and views
+
+```rust
+editors(
+    default(fields = [title]),   // -> ArticleEditor
+    advanced(fields = [title])   // -> ArticleAdvancedEditor
+)
+views(
+    detail(fields = [id, title]),// -> ArticleDetailView
+    row(fields = [id, title]),   // -> ArticleRowView
+    list                         // -> ArticleListView (list routes)
+)
+```
+
+An editor named `default` maps to `<ModelName>Editor`; any other editor name is PascalCased and appended, e.g. `advanced` -> `ArticleAdvancedEditor`. Views always map to `<ModelName><PascalName>View`, so `detail` -> `ArticleDetailView` and `row` -> `ArticleRowView`. `fields = [...]` asks the macro to assert the view/editor covers those entity fields. Because `create` and `edit` responses load `<ModelName>DetailView`, you need a view named `detail` whenever those routes are enabled.
+
+### Routes
+
+| Route                              | Generated path                      | Output                     |
+| ---------------------------------- | ----------------------------------- | -------------------------- |
+| `list(view = ...)`                 | `GET /` and `GET /?page=&per_page=` | HTML page + JSON page      |
+| `show(view = ...)`                 | `GET /<id>`                         | HTML detail + JSON detail  |
+| `create(dto = ..., check = ...)`   | `POST /`                            | JSON (created detail)      |
+| `edit(editor = ..., check = ...)`  | `GET` and `POST /<id>/edit`         | HTML form + JSON (updated) |
+| `custom(path = "...", page = ...)` | `GET` at the given path with `<id>` | HTML page                  |
+
+All paths are relative to the bundle's `prefix` (HTML) or `api_prefix` (JSON). A named editor other than `default` lives at `/<id>/edit/<editor>`. Every `edit` route also emits a lookup endpoint (`GET /<id>/edit/lookup/<field>`) for each `has_many` relation, used by the paginated multi-select widget.
+
+`check` is a function `async fn(&Dto, &DatabaseConnection) -> Result<(), ValidationErrors>`; it is called before writes.
+
+### Field attributes
+
+Entity fields can carry `#[mvc(...)]` metadata:
+
+| Attribute            | Applies to        | Purpose                                                                  |
+| -------------------- | ----------------- | ------------------------------------------------------------------------ |
+| `label = "..."`      | scalar / relation | Column used as the human-readable label; also marks the model as labeled |
+| `page_size = N`      | `has_many`        | Page size for the generated multi-select (default 20)                    |
+| `via_from = "..."`   | `has_many`        | Pivot column pointing at this entity                                     |
+| `via_to = "..."`     | `has_many`        | Pivot column pointing at the related entity                              |
+| `value_kind = "..."` | relation fields   | `"int"`, `"bool"`, or `"string"`; controls form value coercion           |
+
+## Derive macros
+
+### `MvcView`
+
+```rust
+#[derive(MvcView)]
+#[mvc_view(model = Model)]
+```
+
+Generates `MvcViewDetail<Entity>` and `MvcViewList<Entity>`. Primitive fields are cloned from the model. Relation fields are loaded through the entity's generated helpers: `Vec<T>` becomes a batched `has_many` load, and a single relation becomes a `belongs_to` load. List pages preload relations in batch to avoid N+1 queries. The derive also generates a `<View>List` wrapper type (the `MvcViewList::ListTemplate`) that renders a page as escaped JSON.
+
+### `MvcListView`
+
+```rust
+#[derive(MvcListView)]
+#[mvc_list(model = Model, row = ArticleRowView)]
+pub struct ArticleListView {
+    pub page: Page<ArticleRowView>,
+}
+```
+
+Generates `MvcListView<Entity>` with `from_page`. It requires a single field named `page`; add your own `MvcListView` impl if you need extra fields.
+
+### `MvcEditor`
+
+```rust
+#[derive(MvcEditor)]
+#[mvc_editor(model = Model)]
+pub struct ArticleEditor {
+    pub id: u32,
+    pub title: Editable<String>,
+}
+```
+
+Generates:
+
+- `MvcEditor<Entity>` (`load_editor`), loading the model and building each widget.
+- A `<Editor>Dto` patch type with one `Patch<T>` field per editable field, named with the same key as its create-DTO counterpart: `<field>` for `Editable`, `<field>_id` for `ComboSelect`, and `<field>_ids` for `MultiPaginatedSelect`. It also provides its `MvcPatch<Entity>` impl (`apply`): validate, open a transaction, apply only the changed fields, write, sync many-to-many pivots, and commit. If `dto = ...` is supplied, the struct and `MvcPatch` impl are not generated, and you provide both.
+
+Widget-to-form mapping:
+
+| Editor field type         | Generated DTO field | Behavior                                                                            |
+| ------------------------- | ------------------- | ----------------------------------------------------------------------------------- |
+| `Editable<T>`             | `<field>`           | Scalar input; `bool` -> checkbox, integers -> number, `body` -> textarea, else text |
+| `ComboSelect<T>`          | `<field>_id`        | Writes the foreign key `<field>_id`                                                 |
+| `MultiPaginatedSelect<T>` | `<field>_ids`       | Replaces pivot rows via `sync_rel_<field>`                                          |
+
+Edit and create forms use the same JSON field names, so a widget can be reused unchanged in both modes. For a `categories: MultiPaginatedSelect<u32>` editor field, the edit DTO field is `category_ids`, matching `category_ids: Vec<u32>` on the create DTO.
+
+
+`MvcPatch` sends a `Patch::Null` for a required field as a validation error, and a `Patch::Null` for an optional field clears it.
+
+### `MvcCreateDto`
+
+```rust
+#[derive(Deserialize, MvcCreateDto)]
+#[mvc_create(model = Model)]
+pub struct CreateArticleDto {
+    pub title: String,
+    pub category_ids: Vec<i32>,
+}
+```
+
+Generates `MvcCreate<Entity>`: validates, opens a transaction, inserts the model (`id` is `NotSet`), syncs any `*_ids` vector fields through the matching `sync_rel_*` helper, and commits, returning the new primary key.
+
+## Relationships
+
+`#[mvc]` inspects `sea_orm` relation attributes and generates helpers on the entity:
+
+`belongs_to`:
+
+- `load_rel_<field>(db, model)` -> target model
+- `batch_load_rel_<field>(db, models)` -> `HashMap<pk, target>`
+- `build_combo_<field>(db, current_fk)` -> `ComboSelect`
+
+`has_many` (through a pivot entity):
+
+- `load_rel_<field>(db, model)` -> `Vec<target>`
+- `batch_load_rel_<field>(db, models)` -> `HashMap<pk, Vec<target>>`
+- `build_paginated_<field>(db, model_id, page)` -> `MultiPaginatedSelect`
+- `sync_rel_<field>(db, model_id, target_ids)` -> replaces the pivot rows inside a transaction
+
+Pivot naming is derived from the table and field when `#[sea_orm(via = "...")]` is absent: the pivot module defaults to `<singular_table>_<singular_field>` and the columns to `<singular_table>_id` / `<singular_field>_id`. Override them with `via_from` / `via_to`.
+
+If any non-relation field is marked `#[mvc(label = "...")]`, the model gets `MvcLabeledModel` and a `From<Model> for RelationBadge` impl, so labels render consistently in forms and badges.
+
+## Partial updates
+
+`Patch<T>` distinguishes three cases during deserialization:
+
+| JSON             | `Patch<T>`   | SeaORM mapping                             |
+| ---------------- | ------------ | ------------------------------------------ |
+| field absent     | `Unchanged`  | `ActiveValue::NotSet`                      |
+| `"field": null`  | `Null`       | `Set(None)` if optional, error if required |
+| `"field": value` | `Set(value)` | `Set(value)`                               |
+
+`IntoActiveValue` converts a `Patch<T>` into the right `ActiveValue`, with required-vs-optional semantics handled by the impl.
+
+## Validation and errors
+
+- `MvcDtoCheck<Connection>` is the per-DTO validation trait (`async fn check`).
+- `ValidationErrors` is a field-keyed map of messages with helpers (`single`, `add`, `is_empty`).
+- `ApiError` renders JSON: `NotFound` -> 404, `Validation` -> 422 with the error map, `Database` -> 500.
+- `HtmlError::render` renders an Askama template into a `RawHtml` response; `HtmlError` renders a minimal error page and escapes its message.
+
+## Widgets and client behavior
+
+- `Editable<T>`, `ComboSelect<T>`, and `MultiPaginatedSelect<T>` render Askama partials from `templates/partial/`. They emit their DTO field names directly (`title`, `author_id`, `category_ids`) with no mode-specific suffix.
+- `Page<T>` carries `items`, `page`, `page_size`, `total_items`, `total_pages`; `MultiPaginatedSelect` clamps invalid page sizes and computes page counts.
+- `SelectOption<T>` and `RelationBadge<T>` are the shared option/label shapes.
+- `CLIENT_SCRIPT` is an embedded progressive-enhancement script that intercepts submissions of `form[data-mvc-action]`, serializes `[data-mvc-field]` inputs, sends only changed fields as JSON (or the whole payload in `create` mode), and dispatches `mvc:error` on failure. It also keeps checkbox selections across paginated lookups and swaps the next page in place.
+
+## Compile-time guarantees
+
+The `#[mvc]` expansion emits zero-cost static assertions:
+
+- Each declared editor implements `MvcEditor<Entity>`; each listed field is covered via `HasEditorField`.
+- Views named by a `list` route are asserted to implement `MvcListView<Entity>`; every other declared view is asserted to implement `MvcViewDetail<Entity>`; each listed field is covered via `HasViewField`.
+- Route handlers reference the concrete trait methods, so a missing or mismatched view/editor cannot compile.
+
+This is how the framework enforces single responsibility and feature completeness: the trait bounds make the consequences of a change part of the type system.
+
+## Project layout
+
+```
+mvc/
+├── src/
+│   ├── lib.rs          # Public API, prelude, embedded client script
+│   ├── traits.rs       # MvcEntity, view/editor/create/patch traits
+│   ├── patch.rs        # Patch<T>, IntoActiveValue, ValidationErrors, MvcDtoCheck
+│   ├── routing.rs      # RouteBundle, inventory collection, mount_all
+│   ├── widgets.rs      # Editable, ComboSelect, MultiPaginatedSelect, Page, ...
+│   ├── error.rs        # ApiError, HtmlError, Responder impls, escape_html
+│   └── main.rs
+├── mvc_macros/
+│   └── src/
+│       ├── lib.rs              # Proc-macro entry points
+│       ├── parse.rs            # Attribute/field/route parsing, relations
+│       ├── codegen_model.rs    # #[mvc] expansion: entity, helpers, routes
+│       ├── codegen_views.rs    # MvcView expansion
+│       ├── codegen_list_views.rs # MvcListView expansion
+│       ├── codegen_editors.rs  # MvcEditor expansion
+│       └── codegen_create.rs   # MvcCreateDto expansion
+├── templates/partial/          # Askama partials for widgets
+└── tests/                      # Macro expansion and behavior tests
+```
+
+## Building and testing
+
+```sh
+cargo build
+cargo test
+```
+
+The test suite exercises macro expansion, route registration via `inventory`, patch semantics, paginated-select clamping, and HTML escaping.
+
+## Limitations
+
+- Annotated structs must have named fields and cannot be generic.
+- The create and editor codegen special-case a primary key named `id`, and the generated relation helpers assume the related entity's primary key is `id`.
+- `MvcListView` generation requires exactly one `page` field; write the impl manually for richer list views.
+- A `list` route renders HTML through the `MvcListView` struct's own Askama template. The generated `<View>List` wrapper only renders escaped JSON and is not used by the list route itself.
+- Compile-time diagnostics from the macros are currently written in French.
+- The crate is at version `0.1.0`; expect the API to change.

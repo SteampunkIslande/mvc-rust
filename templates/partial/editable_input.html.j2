@@ -3,8 +3,8 @@
   {% if input_kind == "textarea" %}
   <textarea
     id="field_{{ name }}"
-    name="{{ name }}_after"
-    data-mvc-field="{{ name }}_after"
+    name="{{ name }}"
+    data-mvc-field="{{ name }}"
     data-mvc-value-kind="{{ value_kind }}"
     data-mvc-initial='{{ initial_json }}'
   >{{ value }}</textarea>
@@ -12,8 +12,8 @@
   <input
     id="field_{{ name }}"
     type="checkbox"
-    name="{{ name }}_after"
-    data-mvc-field="{{ name }}_after"
+    name="{{ name }}"
+    data-mvc-field="{{ name }}"
     data-mvc-value-kind="{{ value_kind }}"
     data-mvc-initial='{{ initial_json }}'
     {% if initial_json == "true" %}checked{% endif %}
@@ -22,9 +22,9 @@
   <input
     id="field_{{ name }}"
     type="{{ input_kind }}"
-    name="{{ name }}_after"
+    name="{{ name }}"
     value="{{ value }}"
-    data-mvc-field="{{ name }}_after"
+    data-mvc-field="{{ name }}"
     data-mvc-value-kind="{{ value_kind }}"
     data-mvc-initial='{{ initial_json }}'
   />

@@ -1,4 +1,4 @@
-use crate::parse::{extract_generic_inner, normalize_entity_path};
+use crate::parse::{extract_generic_inner, normalize_entity_path, singularize};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{Data, DeriveInput, Fields, Path, Result};
@@ -97,7 +97,6 @@ pub fn expand_mvc_editor(input: DeriveInput) -> Result<TokenStream> {
         }
 
         if let Some(inner_type) = extract_generic_inner(field_type, "Editable") {
-            let after_ident = format_ident!("{}_after", field_ident);
             let field_name = field_ident.to_string();
             let inner_type_name = quote!(#inner_type).to_string();
             let (input_kind, value_kind) = match inner_type_name.as_str() {
@@ -108,7 +107,7 @@ pub fn expand_mvc_editor(input: DeriveInput) -> Result<TokenStream> {
             };
             dto_fields.push(quote! {
                 #[serde(default)]
-                pub #after_ident: ::mvc::Patch<#inner_type>,
+                pub #field_ident: ::mvc::Patch<#inner_type>,
             });
             load_inits.push(quote! {
                 #field_ident: ::mvc::Editable::new(
@@ -120,8 +119,8 @@ pub fn expand_mvc_editor(input: DeriveInput) -> Result<TokenStream> {
             });
             scalar_patch_stmts.push(quote! {
                 let active_value = ::mvc::IntoActiveValue::into_active_value(
-                    self.#after_ident,
-                    stringify!(#after_ident),
+                    self.#field_ident,
+                    stringify!(#field_ident),
                 )?;
                 if !matches!(&active_value, ::mvc::sea_orm::ActiveValue::NotSet) {
                     active_changed = true;
@@ -130,19 +129,18 @@ pub fn expand_mvc_editor(input: DeriveInput) -> Result<TokenStream> {
             });
         } else if let Some(inner_type) = extract_generic_inner(field_type, "ComboSelect") {
             let fk_ident = format_ident!("{}_id", field_ident);
-            let after_ident = format_ident!("{}_id_after", field_ident);
             let build_combo_fn = format_ident!("build_combo_{}", field_ident);
             dto_fields.push(quote! {
                 #[serde(default)]
-                pub #after_ident: ::mvc::Patch<#inner_type>,
+                pub #fk_ident: ::mvc::Patch<#inner_type>,
             });
             load_inits.push(quote! {
                 #field_ident: #model_path::#build_combo_fn(db, model.#fk_ident.clone()).await?,
             });
             scalar_patch_stmts.push(quote! {
                 let active_value = ::mvc::IntoActiveValue::into_active_value(
-                    self.#after_ident,
-                    stringify!(#after_ident),
+                    self.#fk_ident,
+                    stringify!(#fk_ident),
                 )?;
                 if !matches!(&active_value, ::mvc::sea_orm::ActiveValue::NotSet) {
                     active_changed = true;
@@ -150,18 +148,18 @@ pub fn expand_mvc_editor(input: DeriveInput) -> Result<TokenStream> {
                 active.#fk_ident = active_value;
             });
         } else if let Some(inner_type) = extract_generic_inner(field_type, "MultiPaginatedSelect") {
-            let after_ident = format_ident!("{}_after", field_ident);
+            let ids_ident = format_ident!("{}_ids", singularize(&field_ident.to_string()));
             let build_paginated_fn = format_ident!("build_paginated_{}", field_ident);
             let sync_rel_fn = format_ident!("sync_rel_{}", field_ident);
             dto_fields.push(quote! {
                 #[serde(default)]
-                pub #after_ident: ::mvc::Patch<Vec<#inner_type>>,
+                pub #ids_ident: ::mvc::Patch<Vec<#inner_type>>,
             });
             load_inits.push(quote! {
                 #field_ident: #model_path::#build_paginated_fn(db, model.id.clone(), 1).await?,
             });
             pivot_patch_stmts.push(quote! {
-                match self.#after_ident {
+                match self.#ids_ident {
                     ::mvc::Patch::Unchanged => {}
                     ::mvc::Patch::Null => {
                         #model_path::#sync_rel_fn(&txn, id.clone(), &[]).await?;

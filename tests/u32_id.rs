@@ -183,3 +183,13 @@ fn u32_ids_are_supported_across_views_editors_and_routes() {
         mvc::inventory::iter::<mvc::RouteBundle>().any(|bundle| bundle.frontend_base == "/widgets")
     );
 }
+
+#[test]
+fn editor_dto_relation_fields_match_create_dto() {
+    let dto: widgets::WidgetEditorDto =
+        mvc::serde_json::from_str(r#"{"name":"Widget","category_id":1,"tag_ids":[1,2]}"#).unwrap();
+
+    assert!(matches!(dto.name, Patch::Set(name) if name == "Widget"));
+    assert!(matches!(dto.category_id, Patch::Set(1)));
+    assert!(matches!(dto.tag_ids, Patch::Set(ids) if ids == vec![1, 2]));
+}

@@ -84,6 +84,7 @@ impl<T: Display + PartialEq + Serialize> ComboSelect<T> {
 #[template(path = "partial/paginated_select.html.j2")]
 pub struct MultiPaginatedSelect<T: Display + PartialEq + Serialize> {
     pub field_name: &'static str,
+    pub field_key: &'static str,
     pub value_kind: &'static str,
     pub lookup_base_url: String,
     pub page: u64,
@@ -99,6 +100,7 @@ impl<T: Display + PartialEq + Serialize> MultiPaginatedSelect<T> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         field_name: &'static str,
+        field_key: &'static str,
         value_kind: &'static str,
         lookup_base_url: String,
         page: u64,
@@ -116,6 +118,7 @@ impl<T: Display + PartialEq + Serialize> MultiPaginatedSelect<T> {
         let initial_json = serde_json::to_string(&selected_ids).unwrap_or_else(|_| "[]".to_owned());
         Self {
             field_name,
+            field_key,
             value_kind,
             lookup_base_url,
             page: page.max(1),

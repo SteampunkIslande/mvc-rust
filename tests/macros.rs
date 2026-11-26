@@ -190,6 +190,7 @@ fn custom_route_is_registered_in_frontend_bundle() {
 fn paginated_select_clamps_invalid_page_sizes() {
     let select = MultiPaginatedSelect::<i32>::new(
         "categories",
+        "category_ids",
         "int",
         "/articles/1/edit/lookup/categories".to_owned(),
         0,
@@ -202,6 +203,52 @@ fn paginated_select_clamps_invalid_page_sizes() {
     assert_eq!(select.page, 1);
     assert_eq!(select.page_size, 1);
     assert_eq!(select.page_count, 1);
+}
+
+#[test]
+fn widgets_emit_the_same_field_names_as_create_dtos() {
+    let input = Editable::new("title", "text", "string", "Hello".to_owned());
+    let rendered = input.render().unwrap();
+    assert!(rendered.contains(r#"data-mvc-field="title""#), "{rendered}");
+    assert!(!rendered.contains("title_after"));
+
+    let combo = ComboSelect::new(
+        "author_id",
+        "int",
+        3,
+        vec![SelectOption {
+            value: 3,
+            label: "Ada".to_owned(),
+            selected: true,
+        }],
+    );
+    let rendered = combo.render().unwrap();
+    assert!(rendered.contains(r#"data-mvc-field="author_id""#));
+    assert!(!rendered.contains("author_id_after"));
+
+    let select = MultiPaginatedSelect::<i32>::new(
+        "categories",
+        "category_ids",
+        "int",
+        "/articles/1/edit/lookup/categories".to_owned(),
+        1,
+        20,
+        2,
+        vec![2],
+        Vec::new(),
+    );
+    let rendered = select.render().unwrap();
+    assert!(rendered.contains(r#"data-mvc-field="category_ids""#));
+    assert!(!rendered.contains("categories_after"));
+}
+
+#[test]
+fn editor_dto_uses_the_same_field_names_as_create_dto() {
+    let editor: ArticleEditorDto = mvc::serde_json::from_str(r#"{"title":"Hello"}"#).unwrap();
+    assert!(matches!(editor.title, Patch::Set(title) if title == "Hello"));
+
+    let create: CreateArticleDto = mvc::serde_json::from_str(r#"{"title":"Hello"}"#).unwrap();
+    assert_eq!(create.title, "Hello");
 }
 
 #[test]

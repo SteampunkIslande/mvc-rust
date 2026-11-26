@@ -244,6 +244,7 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                 let label_field = format_ident!("{}", mvc_meta.label.as_deref().unwrap_or("id"));
                 let page_size = mvc_meta.page_size.unwrap_or(20).max(1);
                 let field_name = field_ident.to_string();
+                let field_key = format!("{}_ids", singularize(&field_name));
                 let load_single_fn = format_ident!("load_rel_{}", field_ident);
                 let batch_load_fn = format_ident!("batch_load_rel_{}", field_ident);
                 let build_paginated_fn = format_ident!("build_paginated_{}", field_ident);
@@ -343,6 +344,7 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                             let lookup_url = format!("{}/{}/edit/lookup/{}", #prefix, model_id, #field_name);
                             Ok(::mvc::MultiPaginatedSelect::new(
                                 #field_name,
+                                #field_key,
                                 #multi_value_kind,
                                 lookup_url,
                                 current_page,

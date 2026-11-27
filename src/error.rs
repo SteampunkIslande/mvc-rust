@@ -17,6 +17,9 @@ pub struct ApiErrorBody {
 pub enum ApiError {
     NotFound(String),
     Validation(ValidationErrors),
+    Forbidden(String),
+    Conflict(String),
+    Internal(String),
     Database(sea_orm::DbErr),
 }
 
@@ -47,6 +50,27 @@ impl<'r> Responder<'r, 'static> for ApiError {
                 ApiErrorBody {
                     message: "Erreur de validation".to_owned(),
                     validation: Some(errors),
+                },
+            ),
+            Self::Forbidden(message) => (
+                Status::Forbidden,
+                ApiErrorBody {
+                    message,
+                    validation: None,
+                },
+            ),
+            Self::Conflict(message) => (
+                Status::Conflict,
+                ApiErrorBody {
+                    message,
+                    validation: None,
+                },
+            ),
+            Self::Internal(message) => (
+                Status::InternalServerError,
+                ApiErrorBody {
+                    message,
+                    validation: None,
                 },
             ),
             Self::Database(_) => (
@@ -92,6 +116,18 @@ impl From<ApiError> for HtmlError {
             ApiError::Validation(_) => Self {
                 status: Status::UnprocessableEntity,
                 message: "Données invalides".to_owned(),
+            },
+            ApiError::Forbidden(message) => Self {
+                status: Status::Forbidden,
+                message,
+            },
+            ApiError::Conflict(message) => Self {
+                status: Status::Conflict,
+                message,
+            },
+            ApiError::Internal(message) => Self {
+                status: Status::InternalServerError,
+                message,
             },
             ApiError::Database(_) => Self {
                 status: Status::InternalServerError,

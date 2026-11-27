@@ -36,11 +36,35 @@ impl Parse for NamedFieldsSpec {
 
 #[derive(Debug, Clone)]
 pub enum RouteSpec {
-    List { view: Ident },
-    Show { view: Ident },
-    Create { dto: Path, check: Expr },
-    Edit { editor: Ident, check: Expr },
-    Custom { path: String, page: Path },
+    List {
+        view: Ident,
+        context: bool,
+        filters: Option<Path>,
+    },
+    Show {
+        view: Ident,
+        context: bool,
+    },
+    Create {
+        dto: Path,
+        check: Expr,
+        page: Option<Path>,
+        context: bool,
+    },
+    Edit {
+        editor: Ident,
+        check: Expr,
+        context: bool,
+    },
+    Destroy {
+        check: Expr,
+        delete: Option<Expr>,
+    },
+    Custom {
+        path: String,
+        page: Path,
+        context: bool,
+    },
 }
 
 impl Parse for RouteSpec {
@@ -51,32 +75,65 @@ impl Parse for RouteSpec {
 
         match kind.to_string().as_str() {
             "list" => {
-                let key: Ident = content.parse()?;
-                if key != "view" {
-                    return Err(syn::Error::new(key.span(), "Attendu `view = ...`"));
+                let mut view = None;
+                let mut context = false;
+                let mut filters = None;
+                while !content.is_empty() {
+                    let key: Ident = content.parse()?;
+                    content.parse::<Token![=]>()?;
+                    if key == "view" {
+                        view = Some(content.parse()?);
+                    } else if key == "context" {
+                        context = content.parse::<syn::LitBool>()?.value();
+                    } else if key == "filters" {
+                        filters = Some(content.parse()?);
+                    } else {
+                        return Err(syn::Error::new(
+                            key.span(),
+                            "Attendu `view`, `context` ou `filters`",
+                        ));
+                    }
+                    if content.peek(Token![,]) {
+                        content.parse::<Token![,]>()?;
+                    } else if !content.is_empty() {
+                        return Err(content.error("Attendu `,` entre les paramètres de route"));
+                    }
                 }
-                content.parse::<Token![=]>()?;
-                let view = content.parse()?;
-                if !content.is_empty() {
-                    return Err(content.error("Entrée inattendue dans la route `list`"));
-                }
-                Ok(Self::List { view })
+                Ok(Self::List {
+                    view: view.ok_or_else(|| syn::Error::new(kind.span(), "`view` manquant"))?,
+                    context,
+                    filters,
+                })
             }
             "show" => {
-                let key: Ident = content.parse()?;
-                if key != "view" {
-                    return Err(syn::Error::new(key.span(), "Attendu `view = ...`"));
+                let mut view = None;
+                let mut context = false;
+                while !content.is_empty() {
+                    let key: Ident = content.parse()?;
+                    content.parse::<Token![=]>()?;
+                    if key == "view" {
+                        view = Some(content.parse()?);
+                    } else if key == "context" {
+                        context = content.parse::<syn::LitBool>()?.value();
+                    } else {
+                        return Err(syn::Error::new(key.span(), "Attendu `view` ou `context`"));
+                    }
+                    if content.peek(Token![,]) {
+                        content.parse::<Token![,]>()?;
+                    } else if !content.is_empty() {
+                        return Err(content.error("Attendu `,` entre les paramètres de route"));
+                    }
                 }
-                content.parse::<Token![=]>()?;
-                let view = content.parse()?;
-                if !content.is_empty() {
-                    return Err(content.error("Entrée inattendue dans la route `show`"));
-                }
-                Ok(Self::Show { view })
+                Ok(Self::Show {
+                    view: view.ok_or_else(|| syn::Error::new(kind.span(), "`view` manquant"))?,
+                    context,
+                })
             }
             "create" => {
                 let mut dto = None;
                 let mut check = None;
+                let mut page = None;
+                let mut context = false;
                 while !content.is_empty() {
                     let key: Ident = content.parse()?;
                     content.parse::<Token![=]>()?;
@@ -84,8 +141,15 @@ impl Parse for RouteSpec {
                         dto = Some(content.parse()?);
                     } else if key == "check" {
                         check = Some(content.parse()?);
+                    } else if key == "page" {
+                        page = Some(content.parse()?);
+                    } else if key == "context" {
+                        context = content.parse::<syn::LitBool>()?.value();
                     } else {
-                        return Err(syn::Error::new(key.span(), "Attendu `dto` ou `check`"));
+                        return Err(syn::Error::new(
+                            key.span(),
+                            "Attendu `dto`, `check`, `page` ou `context`",
+                        ));
                     }
                     if content.peek(Token![,]) {
                         content.parse::<Token![,]>()?;
@@ -96,11 +160,14 @@ impl Parse for RouteSpec {
                 Ok(Self::Create {
                     dto: dto.ok_or_else(|| syn::Error::new(kind.span(), "`dto` manquant"))?,
                     check: check.ok_or_else(|| syn::Error::new(kind.span(), "`check` manquant"))?,
+                    page,
+                    context,
                 })
             }
             "edit" => {
                 let mut editor = None;
                 let mut check = None;
+                let mut context = false;
                 while !content.is_empty() {
                     let key: Ident = content.parse()?;
                     content.parse::<Token![=]>()?;
@@ -108,8 +175,13 @@ impl Parse for RouteSpec {
                         editor = Some(content.parse()?);
                     } else if key == "check" {
                         check = Some(content.parse()?);
+                    } else if key == "context" {
+                        context = content.parse::<syn::LitBool>()?.value();
                     } else {
-                        return Err(syn::Error::new(key.span(), "Attendu `editor` ou `check`"));
+                        return Err(syn::Error::new(
+                            key.span(),
+                            "Attendu `editor`, `check` ou `context`",
+                        ));
                     }
                     if content.peek(Token![,]) {
                         content.parse::<Token![,]>()?;
@@ -121,11 +193,37 @@ impl Parse for RouteSpec {
                     editor: editor
                         .ok_or_else(|| syn::Error::new(kind.span(), "`editor` manquant"))?,
                     check: check.ok_or_else(|| syn::Error::new(kind.span(), "`check` manquant"))?,
+                    context,
+                })
+            }
+            "destroy" => {
+                let mut check = None;
+                let mut delete = None;
+                while !content.is_empty() {
+                    let key: Ident = content.parse()?;
+                    content.parse::<Token![=]>()?;
+                    if key == "check" {
+                        check = Some(content.parse()?);
+                    } else if key == "delete" {
+                        delete = Some(content.parse()?);
+                    } else {
+                        return Err(syn::Error::new(key.span(), "Attendu `check` ou `delete`"));
+                    }
+                    if content.peek(Token![,]) {
+                        content.parse::<Token![,]>()?;
+                    } else if !content.is_empty() {
+                        return Err(content.error("Attendu `,` entre les paramètres de route"));
+                    }
+                }
+                Ok(Self::Destroy {
+                    check: check.ok_or_else(|| syn::Error::new(kind.span(), "`check` manquant"))?,
+                    delete,
                 })
             }
             "custom" => {
                 let mut path = None;
                 let mut page = None;
+                let mut context = false;
                 while !content.is_empty() {
                     let key: Ident = content.parse()?;
                     content.parse::<Token![=]>()?;
@@ -133,8 +231,13 @@ impl Parse for RouteSpec {
                         path = Some(content.parse::<LitStr>()?);
                     } else if key == "page" {
                         page = Some(content.parse::<Path>()?);
+                    } else if key == "context" {
+                        context = content.parse::<syn::LitBool>()?.value();
                     } else {
-                        return Err(syn::Error::new(key.span(), "Attendu `path` ou `page`"));
+                        return Err(syn::Error::new(
+                            key.span(),
+                            "Attendu `path`, `page` ou `context`",
+                        ));
                     }
                     if content.peek(Token![,]) {
                         content.parse::<Token![,]>()?;
@@ -154,11 +257,15 @@ impl Parse for RouteSpec {
                         "`path` doit commencer par `/` et contenir exactement le paramètre `<id>`",
                     ));
                 }
-                Ok(Self::Custom { path: value, page })
+                Ok(Self::Custom {
+                    path: value,
+                    page,
+                    context,
+                })
             }
             _ => Err(syn::Error::new(
                 kind.span(),
-                "Route inconnue : attendu `list`, `show`, `create`, `edit` ou `custom`",
+                "Route inconnue : attendu `list`, `show`, `create`, `edit`, `destroy` ou `custom`",
             )),
         }
     }
@@ -168,6 +275,8 @@ impl Parse for RouteSpec {
 pub struct MvcArgs {
     pub prefix: Option<String>,
     pub api_prefix: Option<String>,
+    pub guard: Option<Path>,
+    pub access: Option<Path>,
     pub editors: Vec<NamedFieldsSpec>,
     pub views: Vec<NamedFieldsSpec>,
     pub routes: Vec<RouteSpec>,
@@ -186,6 +295,14 @@ impl Parse for MvcArgs {
                 "api_prefix" => {
                     input.parse::<Token![=]>()?;
                     args.api_prefix = Some(input.parse::<LitStr>()?.value());
+                }
+                "guard" => {
+                    input.parse::<Token![=]>()?;
+                    args.guard = Some(input.parse::<Path>()?);
+                }
+                "access" => {
+                    input.parse::<Token![=]>()?;
+                    args.access = Some(input.parse::<Path>()?);
                 }
                 "editors" => {
                     let content;
@@ -213,7 +330,7 @@ impl Parse for MvcArgs {
                 _ => {
                     return Err(syn::Error::new(
                         key.span(),
-                        "Paramètre `#[mvc]` inconnu (attendu: prefix, api_prefix, editors, views, routes)",
+                        "Paramètre `#[mvc]` inconnu (attendu: prefix, api_prefix, guard, access, editors, views, routes)",
                     ));
                 }
             }
@@ -389,6 +506,28 @@ pub fn to_pascal_case(value: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Converts `FormDefs` or `formDefs` to `form_defs` before singularization.
+pub fn to_snake_case(value: &str) -> String {
+    let mut result = String::new();
+    let chars: Vec<char> = value.chars().collect();
+    for (index, character) in chars.iter().enumerate() {
+        if character.is_uppercase() {
+            let previous_is_lower_or_digit = index
+                .checked_sub(1)
+                .and_then(|previous| chars.get(previous))
+                .is_some_and(|previous| previous.is_lowercase() || previous.is_ascii_digit());
+            let next_is_lower = chars.get(index + 1).is_some_and(|next| next.is_lowercase());
+            if !result.is_empty() && (previous_is_lower_or_digit || next_is_lower) {
+                result.push('_');
+            }
+            result.extend(character.to_lowercase());
+        } else {
+            result.push(*character);
+        }
+    }
+    result
 }
 
 pub fn singularize(value: &str) -> String {

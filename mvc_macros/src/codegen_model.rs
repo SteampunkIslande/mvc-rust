@@ -53,7 +53,7 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
         }
     }
 
-    let singular_resource = singularize(&table_name);
+    let singular_resource = singularize(&crate::parse::to_snake_case(&table_name));
     let model_prefix = to_pascal_case(&singular_resource);
     let prefix = args
         .prefix
@@ -63,6 +63,14 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
         .api_prefix
         .take()
         .unwrap_or_else(|| format!("/api/{table_name}"));
+    let guard = args.guard.take();
+    let access = args.access.take();
+    if access.is_some() && guard.is_none() {
+        return Err(syn::Error::new_spanned(
+            &item_struct,
+            "`access = ...` requiert aussi `guard = ...`",
+        ));
+    }
 
     let mut pk_ident = format_ident!("id");
     let mut pk_ty: syn::Type = syn::parse_str("i32")?;
@@ -412,10 +420,10 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
     let mut detail_view_names = ::std::collections::HashSet::new();
     for route in &args.routes {
         match route {
-            RouteSpec::List { view } => {
+            RouteSpec::List { view, .. } => {
                 list_view_names.insert(view.to_string());
             }
-            RouteSpec::Show { view } => {
+            RouteSpec::Show { view, .. } => {
                 detail_view_names.insert(view.to_string());
             }
             _ => {}
@@ -469,22 +477,94 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
     let mut registered_lookup_fields = ::std::collections::HashSet::new();
     let default_detail_view = format_ident!("{}DetailView", model_prefix);
 
+    let guard_param = guard
+        .as_ref()
+        .map(|guard| {
+            let guard = qualify_path(guard);
+            quote!(_mvc_actor: #guard,)
+        })
+        .unwrap_or_default();
+
+    let page_context = |enabled: bool| {
+        if enabled {
+            quote!(&_mvc_actor)
+        } else {
+            quote!(&())
+        }
+    };
+
+    let access_check = |action: TokenStream| {
+        access
+            .as_ref()
+            .map(|access| {
+                let access = qualify_path(access);
+                quote! {
+                    <#access as ::mvc::MvcAccess<super::Entity>>::check(
+                        &_mvc_actor,
+                        db.inner(),
+                        #action,
+                    ).await?;
+                }
+            })
+            .unwrap_or_default()
+    };
+
     for (route_index, route) in args.routes.iter().enumerate() {
         match route {
-            RouteSpec::List { view } => {
+            RouteSpec::List {
+                view,
+                context,
+                filters,
+            } => {
                 let view_type =
                     format_ident!("{}{}View", model_prefix, to_pascal_case(&view.to_string()));
+                let access = access_check(quote!(::mvc::MvcAction::List));
+                if *context && guard.is_none() {
+                    return Err(syn::Error::new_spanned(
+                        view,
+                        "`list(..., context = true)` requiert `guard = ...`",
+                    ));
+                }
+                let list_context = if *context {
+                    quote!(&_mvc_actor)
+                } else {
+                    quote!(&())
+                };
+                let filter_type = filters
+                    .as_ref()
+                    .map(qualify_path)
+                    .unwrap_or_else(|| quote!(::mvc::EmptyFilter));
+                let (filter_param, filter_init) = if filters.is_some() {
+                    (
+                        quote!(
+                            __mvc_query: ::mvc::MvcQuery,
+                        ),
+                        quote! {
+                            let filter = <#filter_type as ::mvc::MvcFilter>::from_query(
+                                __mvc_query.0.as_deref(),
+                            )?;
+                        },
+                    )
+                } else {
+                    (quote!(), quote!(let filter = ::mvc::EmptyFilter;))
+                };
                 frontend_route_idents.push(format_ident!("list_html"));
                 api_route_idents.push(format_ident!("list_json"));
                 frontend_handlers.push(quote! {
                     #[get("/?<page>&<per_page>")]
                     pub async fn list_html(
                         db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        #guard_param
+                        #filter_param
                         page: Option<u64>,
                         per_page: Option<u64>,
                     ) -> Result<::mvc::rocket::response::content::RawHtml<String>, ::mvc::HtmlError> {
+                        #access
+                        #filter_init
                         let template = <super::#view_type as ::mvc::MvcListView<super::Entity>>::load_list_view(
                             db.inner(),
+                            #list_context,
+                            &filter,
                             page.unwrap_or(1),
                             per_page.unwrap_or(20),
                         ).await?;
@@ -495,31 +575,48 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                     #[get("/?<page>&<per_page>")]
                     pub async fn list_json(
                         db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        #guard_param
+                        #filter_param
                         page: Option<u64>,
                         per_page: Option<u64>,
                     ) -> Result<::mvc::rocket::serde::json::Json<::mvc::Page<<super::#view_type as ::mvc::MvcListView<super::Entity>>::Row>>, ::mvc::ApiError> {
-                        let result = <<super::#view_type as ::mvc::MvcListView<super::Entity>>::Row as ::mvc::MvcViewList<super::Entity>>::load_page(
+                        #access
+                        #filter_init
+                        let mut result = <<super::#view_type as ::mvc::MvcListView<super::Entity>>::Row as ::mvc::MvcViewList<super::Entity>>::load_page(
                             db.inner(),
+                            &filter,
                             page.unwrap_or(1),
                             per_page.unwrap_or(20),
                         ).await?;
+                        result.query = ::mvc::MvcFilter::to_query(&filter);
                         Ok(::mvc::rocket::serde::json::Json(result))
                     }
                 });
             }
-            RouteSpec::Show { view } => {
+            RouteSpec::Show { view, context } => {
                 let view_type =
                     format_ident!("{}{}View", model_prefix, to_pascal_case(&view.to_string()));
+                let access = access_check(quote!(::mvc::MvcAction::Show(&id)));
+                if *context && guard.is_none() {
+                    return Err(syn::Error::new_spanned(
+                        view,
+                        "`show(..., context = true)` requiert `guard = ...`",
+                    ));
+                }
+                let detail_context = page_context(*context);
                 frontend_route_idents.push(format_ident!("show_html"));
                 api_route_idents.push(format_ident!("show_json"));
                 frontend_handlers.push(quote! {
                     #[get("/<id>")]
                     pub async fn show_html(
                         db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        #guard_param
                         id: MvcPrimaryKey,
                     ) -> Result<::mvc::rocket::response::content::RawHtml<String>, ::mvc::HtmlError> {
+                        #access
                         let view = <super::#view_type as ::mvc::MvcViewDetail<super::Entity>>::load_detail(
                             db.inner(),
+                            #detail_context,
                             id,
                         ).await?;
                         ::mvc::HtmlError::render(view)
@@ -529,25 +626,43 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                     #[get("/<id>")]
                     pub async fn show_json(
                         db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        #guard_param
                         id: MvcPrimaryKey,
                     ) -> Result<::mvc::rocket::serde::json::Json<super::#view_type>, ::mvc::ApiError> {
+                        #access
                         let result = <super::#view_type as ::mvc::MvcViewDetail<super::Entity>>::load_detail(
                             db.inner(),
+                            #detail_context,
                             id,
                         ).await?;
                         Ok(::mvc::rocket::serde::json::Json(result))
                     }
                 });
             }
-            RouteSpec::Create { dto, check } => {
+            RouteSpec::Create {
+                dto,
+                check,
+                page,
+                context,
+            } => {
                 let check = qualify_check(check);
+                let access = access_check(quote!(::mvc::MvcAction::Create));
+                if *context && guard.is_none() {
+                    return Err(syn::Error::new_spanned(
+                        dto,
+                        "`create(..., context = true)` requiert `guard = ...`",
+                    ));
+                }
+                let create_context = page_context(*context);
                 api_route_idents.push(format_ident!("create_json"));
                 api_handlers.push(quote! {
                     #[post("/", data = "<dto>")]
                     pub async fn create_json(
                         db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        #guard_param
                         dto: ::mvc::rocket::serde::json::Json<super::#dto>,
                     ) -> Result<::mvc::rocket::serde::json::Json<super::#default_detail_view>, ::mvc::ApiError> {
+                        #access
                         let inner = dto.into_inner();
                         (#check)(&inner, db.inner()).await?;
                         let new_id = <super::#dto as ::mvc::MvcCreate<super::Entity>>::insert(
@@ -556,13 +671,42 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                         ).await?;
                         let created = <super::#default_detail_view as ::mvc::MvcViewDetail<super::Entity>>::load_detail(
                             db.inner(),
+                            &(),
                             new_id,
                         ).await?;
                         Ok(::mvc::rocket::serde::json::Json(created))
                     }
                 });
+                if let Some(page) = page {
+                    let page_type = qualify_path(page);
+                    static_assertions.push(quote! {
+                        const _: fn() = || {
+                            fn assert_create_page<T: ::mvc::MvcCreatePage<Entity>>() {}
+                            assert_create_page::<#page>();
+                        };
+                    });
+                    frontend_route_idents.push(format_ident!("create_html"));
+                    frontend_handlers.push(quote! {
+                        #[get("/new")]
+                        pub async fn create_html(
+                            db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                            #guard_param
+                        ) -> Result<::mvc::rocket::response::content::RawHtml<String>, ::mvc::HtmlError> {
+                            #access
+                            let page = <#page_type as ::mvc::MvcCreatePage<super::Entity>>::load_page(
+                                db.inner(),
+                                #create_context,
+                            ).await?;
+                            ::mvc::HtmlError::render(page)
+                        }
+                    });
+                }
             }
-            RouteSpec::Edit { editor, check } => {
+            RouteSpec::Edit {
+                editor,
+                check,
+                context,
+            } => {
                 let check = qualify_check(check);
                 let is_default = editor == "default";
                 let editor_type = if is_default {
@@ -583,14 +727,25 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                 };
                 frontend_route_idents.push(get_fn.clone());
                 api_route_idents.push(post_fn.clone());
+                let access = access_check(quote!(::mvc::MvcAction::Edit(&id)));
+                if *context && guard.is_none() {
+                    return Err(syn::Error::new_spanned(
+                        editor,
+                        "`edit(..., context = true)` requiert `guard = ...`",
+                    ));
+                }
+                let editor_context = page_context(*context);
                 frontend_handlers.push(quote! {
                     #[get(#path)]
                     pub async fn #get_fn(
                         db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        #guard_param
                         id: MvcPrimaryKey,
                     ) -> Result<::mvc::rocket::response::content::RawHtml<String>, ::mvc::HtmlError> {
+                        #access
                         let editor = <super::#editor_type as ::mvc::MvcEditor<super::Entity>>::load_editor(
                             db.inner(),
+                            #editor_context,
                             id,
                         ).await?;
                         ::mvc::HtmlError::render(editor)
@@ -600,9 +755,11 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                     #[post(#path, data = "<dto>")]
                     pub async fn #post_fn(
                         db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        #guard_param
                         id: MvcPrimaryKey,
                         dto: ::mvc::rocket::serde::json::Json<<super::#editor_type as ::mvc::MvcEditor<super::Entity>>::Dto>,
                     ) -> Result<::mvc::rocket::serde::json::Json<super::#default_detail_view>, ::mvc::ApiError> {
+                        #access
                         let inner = dto.into_inner();
                         (#check)(&inner, db.inner()).await?;
                         <<super::#editor_type as ::mvc::MvcEditor<super::Entity>>::Dto as ::mvc::MvcPatch<super::Entity>>::apply(
@@ -612,6 +769,7 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                         ).await?;
                         let updated = <super::#default_detail_view as ::mvc::MvcViewDetail<super::Entity>>::load_detail(
                             db.inner(),
+                            &(),
                             id,
                         ).await?;
                         Ok(::mvc::rocket::serde::json::Json(updated))
@@ -629,9 +787,11 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                         #[get(#lookup_path)]
                         pub async fn #lookup_fn(
                             db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                            #guard_param
                             id: MvcPrimaryKey,
                             page: Option<u64>,
                         ) -> Result<::mvc::rocket::response::content::RawHtml<String>, ::mvc::HtmlError> {
+                            #access
                             let select = super::Entity::#build_fn(db.inner(), id, page.unwrap_or(1))
                                 .await?;
                             ::mvc::HtmlError::render(select)
@@ -639,18 +799,76 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                     });
                 }
             }
-            RouteSpec::Custom { path, page } => {
+            RouteSpec::Destroy { check, delete } => {
+                let check = qualify_check(check);
+                let delete_stmt = if let Some(delete) = delete {
+                    let delete = qualify_check(delete);
+                    quote! {
+                        (#delete)(db.inner(), id.clone()).await?;
+                    }
+                } else {
+                    quote! {
+                        use ::mvc::sea_orm::EntityTrait;
+                        super::Entity::delete_by_id(id).exec(db.inner()).await?;
+                    }
+                };
+                let access = access_check(quote!(::mvc::MvcAction::Delete(&id)));
+                frontend_route_idents.push(format_ident!("destroy_html"));
+                api_route_idents.push(format_ident!("destroy_json"));
+                frontend_handlers.push(quote! {
+                    #[post("/<id>/delete")]
+                    pub async fn destroy_html(
+                        db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        #guard_param
+                        id: MvcPrimaryKey,
+                    ) -> Result<::mvc::rocket::response::Redirect, ::mvc::HtmlError> {
+                        #access
+                        (#check)(db.inner(), id.clone()).await?;
+                        #delete_stmt
+                        Ok(::mvc::rocket::response::Redirect::to(#prefix))
+                    }
+                });
+                api_handlers.push(quote! {
+                    #[delete("/<id>")]
+                    pub async fn destroy_json(
+                        db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        #guard_param
+                        id: MvcPrimaryKey,
+                    ) -> Result<::mvc::rocket::http::Status, ::mvc::ApiError> {
+                        #access
+                        (#check)(db.inner(), id.clone()).await?;
+                        #delete_stmt
+                        Ok(::mvc::rocket::http::Status::NoContent)
+                    }
+                });
+            }
+            RouteSpec::Custom {
+                path,
+                page,
+                context,
+            } => {
                 let page_type = qualify_path(page);
                 let handler_fn = format_ident!("custom_{}_html", route_index);
+                let access = access_check(quote!(::mvc::MvcAction::Custom(#path, &id)));
+                if *context && guard.is_none() {
+                    return Err(syn::Error::new_spanned(
+                        page,
+                        "`custom(..., context = true)` requiert `guard = ...`",
+                    ));
+                }
+                let custom_context = page_context(*context);
                 frontend_route_idents.push(handler_fn.clone());
                 frontend_handlers.push(quote! {
                     #[get(#path)]
                     pub async fn #handler_fn(
                         db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
+                        #guard_param
                         id: MvcPrimaryKey,
                     ) -> Result<::mvc::rocket::response::content::RawHtml<String>, ::mvc::HtmlError> {
+                        #access
                         let page = <#page_type as ::mvc::MvcCustomPage<super::Entity>>::load_page(
                             db.inner(),
+                            #custom_context,
                             id,
                         ).await?;
                         ::mvc::HtmlError::render(page)
@@ -690,7 +908,7 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
     let route_bundle_submit = if !args.routes.is_empty() {
         quote! {
             pub mod __mvc_routes {
-                use ::mvc::rocket::{get, post, routes};
+                use ::mvc::rocket::{delete, get, post, routes};
                 pub type MvcPrimaryKey = <super::Entity as ::mvc::MvcEntity>::PrimaryKeyType;
 
                 #(#frontend_handlers)*

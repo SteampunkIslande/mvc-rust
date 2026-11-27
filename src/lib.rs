@@ -19,8 +19,9 @@ pub use error::{ApiError, HtmlError};
 pub use patch::{IntoActiveValue, MvcDtoCheck, Patch, ValidationErrors};
 pub use routing::{mount_all, RouteBundle};
 pub use traits::{
-    MvcCreate, MvcCustomPage, MvcEditor, MvcEntity, MvcFieldMeta, MvcLabeledModel, MvcListView,
-    MvcPatch, MvcViewDetail, MvcViewList,
+    filter_from_query, filter_to_query, EmptyFilter, MvcAccess, MvcAction, MvcCreate,
+    MvcCreatePage, MvcCustomPage, MvcEditor, MvcEntity, MvcFieldMeta, MvcFilter, MvcLabeledModel,
+    MvcListView, MvcPatch, MvcQuery, MvcViewDetail, MvcViewList,
 };
 pub use widgets::{ComboSelect, Editable, MultiPaginatedSelect, Page, RelationBadge, SelectOption};
 
@@ -168,8 +169,9 @@ pub mod prelude {
     pub use crate::error::{ApiError, HtmlError};
     pub use crate::patch::{IntoActiveValue, MvcDtoCheck, Patch, ValidationErrors};
     pub use crate::traits::{
-        MvcCreate, MvcCustomPage, MvcEditor, MvcEntity, MvcFieldMeta, MvcLabeledModel, MvcListView,
-        MvcPatch, MvcViewDetail, MvcViewList,
+        filter_from_query, filter_to_query, EmptyFilter, MvcAccess, MvcAction, MvcCreate,
+        MvcCreatePage, MvcCustomPage, MvcEditor, MvcEntity, MvcFieldMeta, MvcFilter,
+        MvcLabeledModel, MvcListView, MvcPatch, MvcQuery, MvcViewDetail, MvcViewList,
     };
     pub use crate::widgets::{
         ComboSelect, Editable, MultiPaginatedSelect, Page, RelationBadge, SelectOption,

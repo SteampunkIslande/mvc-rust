@@ -155,6 +155,8 @@ Applied to a struct with named fields (normally a SeaORM `Model`). It splits wor
 | -------------- | ---------------------------------------------------------- | ------------------- |
 | `prefix`       | Base path for the HTML (frontend) routes                   | `/<table_name>`     |
 | `api_prefix`   | Base path for the JSON (API) routes                        | `/api/<table_name>` |
+| `guard`        | Rocket request guard injected into every generated handler | none                |
+| `access`       | Type implementing `MvcAccess<Entity>` for authorization    | none                |
 | `editors(...)` | Editors you claim to provide, with optional field coverage | none                |
 | `views(...)`   | Views you claim to provide, with optional field coverage   | none                |
 | `routes(...)`  | Routes to generate and wire                                | none                |
@@ -179,13 +181,87 @@ An editor named `default` maps to `<ModelName>Editor`; any other editor name is 
 
 | Route                              | Generated path                      | Output                     |
 | ---------------------------------- | ----------------------------------- | -------------------------- |
-| `list(view = ...)`                 | `GET /` and `GET /?page=&per_page=` | HTML page + JSON page      |
-| `show(view = ...)`                 | `GET /<id>`                         | HTML detail + JSON detail  |
-| `create(dto = ..., check = ...)`   | `POST /`                            | JSON (created detail)      |
-| `edit(editor = ..., check = ...)`  | `GET` and `POST /<id>/edit`         | HTML form + JSON (updated) |
-| `custom(path = "...", page = ...)` | `GET` at the given path with `<id>` | HTML page                  |
+| `list(view = ..., context = true, filters = MyFilters)` | `GET /` + query-string filters | HTML page + JSON page |
+| `show(view = ..., context = true)`     | `GET /<id>`                         | HTML detail + JSON detail  |
+| `create(dto = ..., check = ..., page = ..., context = true)` | `POST /` + `GET /new` | JSON (created detail) + optional HTML form |
+| `edit(editor = ..., check = ..., context = true)` | `GET` and `POST /<id>/edit` | HTML form + JSON (updated) |
+| `destroy(check = ..., delete = ...)`   | `DELETE /<id>` + `POST /<id>/delete` | JSON 204 + HTML redirect   |
+| `custom(path = "...", page = ..., context = true)` | `GET` at the given path with `<id>` | HTML page                  |
 
 All paths are relative to the bundle's `prefix` (HTML) or `api_prefix` (JSON). A named editor other than `default` lives at `/<id>/edit/<editor>`. Every `edit` route also emits a lookup endpoint (`GET /<id>/edit/lookup/<field>`) for each `has_many` relation, used by the paginated multi-select widget.
+
+`destroy` runs `check(db, id)` then deletes the row. Pass `delete = my_delete` to replace the default `delete_by_id` with an atomic, domain-specific deletion. `create(page = MyCreatePage)` adds `GET /new`, rendered by `MvcCreatePage`; the page usually hosts a `data-mvc-mode="create"` form.
+
+### Filtered lists
+
+`list(..., filters = MyFilters)` parses the query string into a flat filter struct and passes it to the view:
+
+```rust
+#[derive(Default, Serialize, Deserialize)]
+pub struct BookFilters {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+impl MvcFilter for BookFilters {
+    fn from_query(query: Option<&str>) -> Result<Self, ApiError> { mvc::filter_from_query(query) }
+    fn to_query(&self) -> String { mvc::filter_to_query(self) }
+}
+```
+
+The row view declares how the filter is applied to the SeaORM query:
+
+```rust
+#[mvc_view(model = Model, filter = BookFilters, filter_with = apply_book_filters)]
+```
+
+`apply_book_filters(query: Select<Entity>, filter: &BookFilters) -> Select<Entity>` adds the conditions. Pagination keeps the filters: `Page::query` stores the serialized filter and `page.page_url(n)` builds the next URL. `page` and `per_page` are stripped before deserialization.
+
+### Context injection
+
+`context = true` passes the configured guard to the page loader. This is how list, detail, edit and create pages receive the current user:
+
+```rust
+impl MvcListView<Entity> for UserListView {
+    type Row = UserRowView;
+    type Context = Authenticated;
+    type Filter = EmptyFilter;
+
+    fn from_page(
+        page: Page<Self::Row>,
+        actor: &Self::Context,
+        _filter: &Self::Filter,
+    ) -> Self {
+        Self { user: PageUser::from_actor(actor), page }
+    }
+}
+```
+
+The same associated `Context` exists on `MvcViewDetail`, `MvcEditor`, `MvcCreatePage` and `MvcCustomPage`. Without `context = true`, the context is `()`.
+
+### Authentication and authorization
+
+```rust
+#[mvc(
+    guard = crate::auth::Authenticated,
+    access = crate::routes::access::AdminAccess,
+    // ...
+)]
+```
+
+Every generated handler takes the guard and calls `MvcAccess::check(actor, db, action)` before touching the database. `MvcAction` distinguishes `List`, `Show`, `Create`, `Edit`, `Delete` and `Custom`, so one access implementation covers the whole entity:
+
+```rust
+impl MvcAccess<Entity> for AdminAccess {
+    type Actor = Authenticated;
+
+    async fn check(actor: &Authenticated, _db: &DatabaseConnection, _action: MvcAction<'_, i64>) -> Result<(), ApiError> {
+        if actor.user.is_admin { Ok(()) } else { Err(ApiError::Forbidden("Admins only".into())) }
+    }
+}
+```
+
+Access is entity-level. `MvcAction` receives the row id for row-level decisions; use the action variant when create/list differ from show/edit/delete.
 
 `check` is a function `async fn(&Dto, &DatabaseConnection) -> Result<(), ValidationErrors>`; it is called before writes.
 

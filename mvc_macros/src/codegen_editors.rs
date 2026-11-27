@@ -229,9 +229,11 @@ pub fn expand_mvc_editor(input: DeriveInput) -> Result<TokenStream> {
         #[::mvc::async_trait]
         impl ::mvc::MvcEditor<#model_path> for #editor_ident {
             type Dto = #target_dto_type;
+            type Context = ();
 
             async fn load_editor(
                 db: &::mvc::sea_orm::DatabaseConnection,
+                _context: &Self::Context,
                 id: <#model_path as ::mvc::MvcEntity>::PrimaryKeyType,
             ) -> Result<Self, ::mvc::HtmlError> {
                 use ::mvc::sea_orm::EntityTrait;

@@ -38,8 +38,11 @@ pub struct ArticleReviewPage {
 
 #[async_trait]
 impl MvcCustomPage<Entity> for ArticleReviewPage {
+    type Context = ();
+
     async fn load_page(
         _db: &DatabaseConnection,
+        _context: &Self::Context,
         id: <Entity as MvcEntity>::PrimaryKeyType,
     ) -> Result<Self, HtmlError> {
         Ok(Self { id })
@@ -262,8 +265,9 @@ fn list_page_view_uses_its_own_template() {
         page_size: 20,
         total_items: 1,
         total_pages: 1,
+        query: String::new(),
     };
-    let view = <ArticleListView as MvcListView<Entity>>::from_page(page);
+    let view = <ArticleListView as MvcListView<Entity>>::from_page(page, &(), &mvc::EmptyFilter);
     let rendered = view.render().unwrap();
 
     assert_eq!(rendered, "1");
@@ -281,6 +285,7 @@ fn generated_list_template_escapes_serialized_content() {
             page_size: 20,
             total_items: 1,
             total_pages: 1,
+            query: String::new(),
         },
     };
     let rendered = template.render().unwrap();

@@ -140,8 +140,11 @@ pub mod widgets {
 
     #[async_trait]
     impl MvcCustomPage<Entity> for WidgetReviewPage {
+        type Context = ();
+
         async fn load_page(
             _db: &DatabaseConnection,
+            _context: &Self::Context,
             id: <Entity as MvcEntity>::PrimaryKeyType,
         ) -> Result<Self, HtmlError> {
             Ok(Self { id })

@@ -36,6 +36,14 @@ fn is_primitive(ty: &Type) -> bool {
             | "usize"
             | "f32"
             | "f64"
+            | "OffsetDateTime"
+            | "DateTime"
+            | "DateTimeUtc"
+            | "DateTimeWithTimeZone"
+            | "NaiveDateTime"
+            | "NaiveDate"
+            | "Decimal"
+            | "Uuid"
     )
 }
 
@@ -63,14 +71,24 @@ pub fn expand_mvc_view(input: DeriveInput) -> Result<TokenStream> {
     }
 
     let mut model_path: Option<Path> = None;
+    let mut filter_type: Option<Path> = None;
+    let mut filter_with: Option<Path> = None;
     for attr in &input.attrs {
         if attr.path().is_ident("mvc_view") {
             attr.parse_nested_meta(|nested| {
                 if nested.path.is_ident("model") {
                     model_path = Some(nested.value()?.parse()?);
                     Ok(())
+                } else if nested.path.is_ident("filter") {
+                    filter_type = Some(nested.value()?.parse()?);
+                    Ok(())
+                } else if nested.path.is_ident("filter_with") {
+                    filter_with = Some(nested.value()?.parse()?);
+                    Ok(())
                 } else {
-                    Err(nested.error("Attribut `#[mvc_view]` inconnu (attendu `model = ...`)"))
+                    Err(nested.error(
+                        "Attribut `#[mvc_view]` inconnu (attendu `model`, `filter` ou `filter_with`)",
+                    ))
                 }
             })?;
         }
@@ -79,6 +97,18 @@ pub fn expand_mvc_view(input: DeriveInput) -> Result<TokenStream> {
     let model_path = model_path.ok_or_else(|| {
         syn::Error::new_spanned(&input, "`#[mvc_view(model = Entity)]` est obligatoire")
     })?;
+    if filter_type.is_some() != filter_with.is_some() {
+        return Err(syn::Error::new_spanned(
+            &input,
+            "`filter = ...` et `filter_with = ...` doivent être fournis ensemble",
+        ));
+    }
+    let filter_type = filter_type.unwrap_or_else(|| syn::parse_quote!(::mvc::EmptyFilter));
+    let filter_query = filter_with.as_ref().map(|filter_with| {
+        quote! {
+            let query = #filter_with(query, filter);
+        }
+    });
     let model_path = normalize_entity_path(model_path);
     let (fields_module, has_view_field) = view_scope(&model_path);
 
@@ -172,8 +202,11 @@ pub fn expand_mvc_view(input: DeriveInput) -> Result<TokenStream> {
 
         #[::mvc::async_trait]
         impl ::mvc::MvcViewDetail<#model_path> for #view_ident {
+            type Context = ();
+
             async fn load_detail(
                 db: &::mvc::sea_orm::DatabaseConnection,
+                _context: &Self::Context,
                 id: <#model_path as ::mvc::MvcEntity>::PrimaryKeyType,
             ) -> Result<Self, ::mvc::ApiError> {
                 use ::mvc::sea_orm::EntityTrait;
@@ -238,16 +271,20 @@ pub fn expand_mvc_view(input: DeriveInput) -> Result<TokenStream> {
         #[::mvc::async_trait]
         impl ::mvc::MvcViewList<#model_path> for #view_ident {
             type ListTemplate = #list_wrapper_ident;
+            type Filter = #filter_type;
 
             async fn load_page(
                 db: &::mvc::sea_orm::DatabaseConnection,
+                filter: &Self::Filter,
                 page: u64,
                 page_size: u64,
             ) -> Result<::mvc::Page<Self>, ::mvc::ApiError> {
                 use ::mvc::sea_orm::{EntityTrait, PaginatorTrait};
                 let current_page = page.max(1);
                 let page_size = page_size.max(1);
-                let paginator = #model_path::find().paginate(db, page_size);
+                let query = #model_path::find();
+                #filter_query
+                let paginator = query.paginate(db, page_size);
                 let total_items = paginator.num_items().await?;
                 let total_pages = if total_items == 0 {
                     1
@@ -268,16 +305,19 @@ pub fn expand_mvc_view(input: DeriveInput) -> Result<TokenStream> {
                     page_size,
                     total_items,
                     total_pages,
+                    query: String::new(),
                 })
             }
 
             async fn load_list_template(
                 db: &::mvc::sea_orm::DatabaseConnection,
+                filter: &Self::Filter,
                 page: u64,
                 page_size: u64,
             ) -> Result<Self::ListTemplate, ::mvc::HtmlError> {
                 let page = <Self as ::mvc::MvcViewList<#model_path>>::load_page(
                     db,
+                    filter,
                     page,
                     page_size,
                 )

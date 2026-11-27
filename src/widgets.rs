@@ -22,6 +22,21 @@ pub struct Page<T> {
     pub page_size: u64,
     pub total_items: u64,
     pub total_pages: u64,
+    /// Serialized filters, excluding pagination, used to keep the query string
+    /// when building pagination links. Not part of the JSON payload.
+    #[serde(skip)]
+    pub query: String,
+}
+
+impl<T> Page<T> {
+    /// URL query string for `page`, preserving the active filters.
+    pub fn page_url(&self, page: u64) -> String {
+        if self.query.is_empty() {
+            format!("?page={page}")
+        } else {
+            format!("?{}&page={page}", self.query)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Template)]

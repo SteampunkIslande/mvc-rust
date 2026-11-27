@@ -82,8 +82,14 @@ pub fn expand_mvc_list_view(input: DeriveInput) -> Result<TokenStream> {
     Ok(quote! {
         impl ::mvc::MvcListView<#model_path> for #view_ident {
             type Row = #row_path;
+            type Context = ();
+            type Filter = <#row_path as ::mvc::MvcViewList<#model_path>>::Filter;
 
-            fn from_page(page: ::mvc::Page<Self::Row>) -> Self {
+            fn from_page(
+                page: ::mvc::Page<Self::Row>,
+                _context: &Self::Context,
+                _filter: &Self::Filter,
+            ) -> Self {
                 Self { page }
             }
         }

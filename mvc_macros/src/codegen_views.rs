@@ -106,7 +106,7 @@ pub fn expand_mvc_view(input: DeriveInput) -> Result<TokenStream> {
     let filter_type = filter_type.unwrap_or_else(|| syn::parse_quote!(::mvc::EmptyFilter));
     let filter_query = filter_with.as_ref().map(|filter_with| {
         quote! {
-            let query = #filter_with(query, filter);
+            query = #filter_with(query, filter);
         }
     });
     let model_path = normalize_entity_path(model_path);
@@ -282,7 +282,7 @@ pub fn expand_mvc_view(input: DeriveInput) -> Result<TokenStream> {
                 use ::mvc::sea_orm::{EntityTrait, PaginatorTrait};
                 let current_page = page.max(1);
                 let page_size = page_size.max(1);
-                let query = #model_path::find();
+                let mut query = #model_path::find();
                 #filter_query
                 let paginator = query.paginate(db, page_size);
                 let total_items = paginator.num_items().await?;

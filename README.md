@@ -156,6 +156,7 @@ Applied to a struct with named fields (normally a SeaORM `Model`). It splits wor
 | `prefix`       | Base path for the HTML (frontend) routes                   | `/<table_name>`     |
 | `api_prefix`   | Base path for the JSON (API) routes                        | `/api/<table_name>` |
 | `guard`        | Rocket request guard injected into every generated handler | none                |
+| `write_guard`  | Extra Rocket guard for state-changing handlers             | none                |
 | `access`       | Type implementing `MvcAccess<Entity>` for authorization    | none                |
 | `editors(...)` | Editors you claim to provide, with optional field coverage | none                |
 | `views(...)`   | Views you claim to provide, with optional field coverage   | none                |
@@ -179,18 +180,20 @@ An editor named `default` maps to `<ModelName>Editor`; any other editor name is 
 
 ### Routes
 
-| Route                              | Generated path                      | Output                     |
-| ---------------------------------- | ----------------------------------- | -------------------------- |
-| `list(view = ..., context = true, filters = MyFilters)` | `GET /` + query-string filters | HTML page + JSON page |
-| `show(view = ..., context = true)`     | `GET /<id>`                         | HTML detail + JSON detail  |
-| `create(dto = ..., check = ..., page = ..., context = true)` | `POST /` + `GET /new` | JSON (created detail) + optional HTML form |
-| `edit(editor = ..., check = ..., context = true)` | `GET` and `POST /<id>/edit` | HTML form + JSON (updated) |
-| `destroy(check = ..., delete = ...)`   | `DELETE /<id>` + `POST /<id>/delete` | JSON 204 + HTML redirect   |
-| `custom(path = "...", page = ..., context = true)` | `GET` at the given path with `<id>` | HTML page                  |
+| Route                                                        | Generated path                       | Output                                     |
+| ------------------------------------------------------------ | ------------------------------------ | ------------------------------------------ |
+| `list(view = ..., context = true, filters = MyFilters)`      | `GET /` + query-string filters       | HTML page + JSON page                      |
+| `show(view = ..., context = true)`                           | `GET /<id>`                          | HTML detail + JSON detail                  |
+| `create(dto = ..., check = ..., page = ..., context = true)` | `POST /` + `GET /new`                | JSON (created detail) + optional HTML form |
+| `edit(editor = ..., check = ..., context = true)`            | `GET` and `POST /<id>/edit`          | HTML form + JSON (updated)                 |
+| `destroy(check = ..., delete = ..., dto = DeleteDto)`        | `DELETE /<id>` + `POST /<id>/delete` | JSON 204 + HTML redirect                   |
+| `custom(path = "...", page = ..., context = true)`           | `GET` at the given path with `<id>`  | HTML page                                  |
 
 All paths are relative to the bundle's `prefix` (HTML) or `api_prefix` (JSON). A named editor other than `default` lives at `/<id>/edit/<editor>`. Every `edit` route also emits a lookup endpoint (`GET /<id>/edit/lookup/<field>`) for each `has_many` relation, used by the paginated multi-select widget.
 
-`destroy` runs `check(db, id)` then deletes the row. Pass `delete = my_delete` to replace the default `delete_by_id` with an atomic, domain-specific deletion. `create(page = MyCreatePage)` adds `GET /new`, rendered by `MvcCreatePage`; the page usually hosts a `data-mvc-mode="create"` form.
+`destroy` runs `check(db, id)` then deletes the row. Pass `delete = my_delete` to replace the default `delete_by_id` with an atomic, domain-specific deletion. Add `dto = MyDeleteDto` when deletion needs a request body (for example an `expected_name` confirmation): both handlers then accept JSON and call `check(&dto, db, id)` / `delete(&dto, db, id)`. `create(page = MyCreatePage)` adds `GET /new`, rendered by `MvcCreatePage`; the page usually hosts a `data-mvc-mode="create"` form.
+
+`write_guard = MyGuard` adds a second request guard to every state-changing handler (`create`, `edit` POST and both `destroy` variants). It is independent of `guard` and is the intended place for CSRF/same-origin checks. The built-in `CLIENT_SCRIPT` sends `X-MVC-Action: write`, so a guard can require that header and reject `Sec-Fetch-Site: cross-site`.
 
 ### Filtered lists
 
@@ -239,6 +242,27 @@ impl MvcListView<Entity> for UserListView {
 
 The same associated `Context` exists on `MvcViewDetail`, `MvcEditor`, `MvcCreatePage` and `MvcCustomPage`. Without `context = true`, the context is `()`.
 
+Derived detail views and editors can receive a context value directly. Add `context = MyContext` to the derive and mark the injected field with `#[mvc_context]`:
+
+```rust
+#[derive(Serialize, MvcView, Template)]
+#[mvc_view(model = Model, context = Authenticated)]
+pub struct UserDetailView {
+    #[mvc_context]
+    pub user: PageUser,
+    pub id: i64,
+    pub username: String,
+}
+
+impl MvcContextValue<Authenticated> for PageUser {
+    fn from_context(context: &Authenticated) -> Self {
+        PageUser::from_actor(context)
+    }
+}
+```
+
+`#[mvc_context]` fields are initialized from the guard; they are not model fields and do not participate in `HasViewField`. A context view cannot be used as a list row, so its generated `MvcViewList` impl is omitted. When `create` or `edit` uses `context = true`, the generated JSON response also loads `<Model>DetailView` with the guard, so that detail view must use the same `Context` type.
+
 ### Authentication and authorization
 
 ```rust
@@ -286,7 +310,7 @@ Entity fields can carry `#[mvc(...)]` metadata:
 #[mvc_view(model = Model)]
 ```
 
-Generates `MvcViewDetail<Entity>` and `MvcViewList<Entity>`. Primitive fields are cloned from the model. Relation fields are loaded through the entity's generated helpers: `Vec<T>` becomes a batched `has_many` load, and a single relation becomes a `belongs_to` load. List pages preload relations in batch to avoid N+1 queries. The derive also generates a `<View>List` wrapper type (the `MvcViewList::ListTemplate`) that renders a page as escaped JSON.
+Generates `MvcViewDetail<Entity>` and `MvcViewList<Entity>`. Primitive fields are cloned from the model. Relation fields are loaded through the entity's generated helpers: `Vec<T>` becomes a batched `has_many` load, and a single relation becomes a `belongs_to` load. List pages preload relations in batch to avoid N+1 queries. The derive also generates a `<View>List` wrapper type (the `MvcViewList::ListTemplate`) that renders a page as escaped JSON. Add `context = MyContext` and a `#[mvc_context]` field to inject request context; such a view is detail-only and no `MvcViewList` impl is generated.
 
 ### `MvcListView`
 
@@ -315,6 +339,8 @@ Generates:
 
 - `MvcEditor<Entity>` (`load_editor`), loading the model and building each widget.
 - A `<Editor>Dto` patch type with one `Patch<T>` field per editable field, named with the same key as its create-DTO counterpart: `<field>` for `Editable`, `<field>_id` for `ComboSelect`, and `<field>_ids` for `MultiPaginatedSelect`. It also provides its `MvcPatch<Entity>` impl (`apply`): validate, open a transaction, apply only the changed fields, write, sync many-to-many pivots, and commit. If `dto = ...` is supplied, the struct and `MvcPatch` impl are not generated, and you provide both.
+
+`#[mvc_editor(model = Model, context = MyContext)]` plus a `#[mvc_context]` field injects request context into the editor page without adding a DTO field.
 
 Widget-to-form mapping:
 
@@ -388,6 +414,19 @@ If any non-relation field is marked `#[mvc(label = "...")]`, the model gets `Mvc
 - `Page<T>` carries `items`, `page`, `page_size`, `total_items`, `total_pages`; `MultiPaginatedSelect` clamps invalid page sizes and computes page counts.
 - `SelectOption<T>` and `RelationBadge<T>` are the shared option/label shapes.
 - `CLIENT_SCRIPT` is an embedded progressive-enhancement script that intercepts submissions of `form[data-mvc-action]`, serializes `[data-mvc-field]` inputs, sends only changed fields as JSON (or the whole payload in `create` mode), and dispatches `mvc:error` on failure. It also keeps checkbox selections across paginated lookups and swaps the next page in place.
+
+### Error pages
+
+Generated HTML handlers return `HtmlError`, which otherwise renders a bare built-in page. Applications can install their own renderer once at startup:
+
+```rust
+mvc::set_html_error_renderer(|status, message| {
+    // render an Askama template, return None to use the built-in page
+    Some(my_error_page(status, message))
+});
+```
+
+This keeps authorization and validation failures inside the application's layout while leaving the generic behavior available for tests and small apps.
 
 ## Compile-time guarantees
 

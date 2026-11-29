@@ -16,6 +16,17 @@ impl<'r> FromRequest<'r> for Actor {
     }
 }
 
+pub struct WriteGuard;
+
+#[mvc::rocket::async_trait]
+impl<'r> FromRequest<'r> for WriteGuard {
+    type Error = ();
+
+    async fn from_request(_request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        Outcome::Success(WriteGuard)
+    }
+}
+
 pub struct Access;
 
 #[async_trait]
@@ -35,6 +46,7 @@ impl MvcAccess<Entity> for Access {
     prefix = "/items",
     api_prefix = "/api/items",
     guard = Actor,
+    write_guard = WriteGuard,
     access = Access,
     editors(default(fields = [name])),
     views(detail(fields = [id, name]), row(fields = [id, name]), list),

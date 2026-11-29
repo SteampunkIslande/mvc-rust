@@ -15,13 +15,13 @@ pub use sea_orm;
 pub use serde;
 pub use serde_json;
 
-pub use error::{ApiError, HtmlError};
+pub use error::{set_html_error_renderer, ApiError, HtmlError, HtmlErrorRenderer};
 pub use patch::{IntoActiveValue, MvcDtoCheck, Patch, ValidationErrors};
 pub use routing::{mount_all, RouteBundle};
 pub use traits::{
-    filter_from_query, filter_to_query, EmptyFilter, MvcAccess, MvcAction, MvcCreate,
-    MvcCreatePage, MvcCustomPage, MvcEditor, MvcEntity, MvcFieldMeta, MvcFilter, MvcLabeledModel,
-    MvcListView, MvcPatch, MvcQuery, MvcViewDetail, MvcViewList,
+    filter_from_query, filter_to_query, EmptyFilter, MvcAccess, MvcAction, MvcContextValue,
+    MvcCreate, MvcCreatePage, MvcCustomPage, MvcEditor, MvcEntity, MvcFieldMeta, MvcFilter,
+    MvcLabeledModel, MvcListView, MvcPatch, MvcQuery, MvcViewDetail, MvcViewList,
 };
 pub use widgets::{ComboSelect, Editable, MultiPaginatedSelect, Page, RelationBadge, SelectOption};
 
@@ -92,7 +92,7 @@ document.addEventListener("submit", async (event) => {
   try {
     const response = await fetch(form.dataset.mvcAction, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-MVC-Action": "write" },
       body: JSON.stringify(payload),
     });
 
@@ -106,7 +106,13 @@ document.addEventListener("submit", async (event) => {
     }
 
     const error = await response.json().catch(() => ({ message: "Erreur serveur" }));
-    form.dispatchEvent(new CustomEvent("mvc:error", { detail: error, bubbles: true }));
+    const validation = error.validation && error.validation.errors
+      ? Object.values(error.validation.errors).flat().join(" ")
+      : "";
+    form.dispatchEvent(new CustomEvent("mvc:error", {
+      detail: { ...error, message: validation ? `${error.message} : ${validation}` : error.message },
+      bubbles: true,
+    }));
   } catch (error) {
     form.dispatchEvent(new CustomEvent("mvc:error", {
       detail: { message: error instanceof Error ? error.message : "Erreur réseau" },
@@ -166,11 +172,11 @@ document.addEventListener("click", async (event) => {
 
 pub mod prelude {
     pub use crate::async_trait;
-    pub use crate::error::{ApiError, HtmlError};
+    pub use crate::error::{set_html_error_renderer, ApiError, HtmlError, HtmlErrorRenderer};
     pub use crate::patch::{IntoActiveValue, MvcDtoCheck, Patch, ValidationErrors};
     pub use crate::traits::{
-        filter_from_query, filter_to_query, EmptyFilter, MvcAccess, MvcAction, MvcCreate,
-        MvcCreatePage, MvcCustomPage, MvcEditor, MvcEntity, MvcFieldMeta, MvcFilter,
+        filter_from_query, filter_to_query, EmptyFilter, MvcAccess, MvcAction, MvcContextValue,
+        MvcCreate, MvcCreatePage, MvcCustomPage, MvcEditor, MvcEntity, MvcFieldMeta, MvcFilter,
         MvcLabeledModel, MvcListView, MvcPatch, MvcQuery, MvcViewDetail, MvcViewList,
     };
     pub use crate::widgets::{

@@ -1,7 +1,14 @@
 use crate::parse::{extract_generic_inner, normalize_entity_path, singularize};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use syn::{Data, DeriveInput, Fields, Path, Result};
+use syn::{Data, DeriveInput, Fields, Ident, Path, Result, Type};
+
+fn has_mvc_context_attr(field: &syn::Field) -> bool {
+    field
+        .attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("mvc_context"))
+}
 
 fn editor_scope(model_path: &Path) -> (TokenStream, TokenStream, TokenStream) {
     if model_path.segments.len() == 1 {
@@ -35,6 +42,7 @@ pub fn expand_mvc_editor(input: DeriveInput) -> Result<TokenStream> {
 
     let mut model_path: Option<Path> = None;
     let mut custom_dto: Option<Path> = None;
+    let mut context_type: Option<Type> = None;
     for attr in &input.attrs {
         if attr.path().is_ident("mvc_editor") {
             attr.parse_nested_meta(|nested| {
@@ -44,8 +52,13 @@ pub fn expand_mvc_editor(input: DeriveInput) -> Result<TokenStream> {
                 } else if nested.path.is_ident("dto") {
                     custom_dto = Some(nested.value()?.parse()?);
                     Ok(())
+                } else if nested.path.is_ident("context") {
+                    context_type = Some(nested.value()?.parse()?);
+                    Ok(())
                 } else {
-                    Err(nested.error("Attribut `#[mvc_editor]` inconnu"))
+                    Err(nested.error(
+                        "Attribut `#[mvc_editor]` inconnu (attendu `model`, `dto` ou `context`)",
+                    ))
                 }
             })?;
         }
@@ -81,10 +94,21 @@ pub fn expand_mvc_editor(input: DeriveInput) -> Result<TokenStream> {
     let mut load_inits = Vec::new();
     let mut scalar_patch_stmts = Vec::new();
     let mut pivot_patch_stmts = Vec::new();
+    let mut context_field: Option<(Ident, Type)> = None;
 
     for field in fields {
         let field_ident = field.ident.as_ref().unwrap();
         let field_type = &field.ty;
+        if has_mvc_context_attr(field) {
+            if context_type.is_none() {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "`#[mvc_context]` requiert `context = ...` sur `#[mvc_editor]`",
+                ));
+            }
+            context_field = Some((field_ident.clone(), field_type.clone()));
+            continue;
+        }
         field_assertions.push(quote! {
             impl #has_editor_field<#fields_module::#field_ident> for #editor_ident {}
         });
@@ -172,6 +196,24 @@ pub fn expand_mvc_editor(input: DeriveInput) -> Result<TokenStream> {
         }
     }
 
+    let has_context_field = context_field.is_some();
+    if let Some((field_ident, field_type)) = &context_field {
+        let context_type = context_type
+            .as_ref()
+            .expect("context type checked while parsing fields");
+        load_inits.push(quote! {
+            #field_ident: <#field_type as ::mvc::MvcContextValue<#context_type>>::from_context(context),
+        });
+    }
+    let editor_context_type: Type = context_type
+        .clone()
+        .unwrap_or_else(|| syn::parse_quote!(()));
+    let context_param = if has_context_field {
+        quote!(context)
+    } else {
+        quote!(_context)
+    };
+
     let generated_dto = if custom_dto.is_none() {
         quote! {
             #[derive(Debug, Clone, Default, ::mvc::serde::Deserialize)]
@@ -229,11 +271,11 @@ pub fn expand_mvc_editor(input: DeriveInput) -> Result<TokenStream> {
         #[::mvc::async_trait]
         impl ::mvc::MvcEditor<#model_path> for #editor_ident {
             type Dto = #target_dto_type;
-            type Context = ();
+            type Context = #editor_context_type;
 
             async fn load_editor(
                 db: &::mvc::sea_orm::DatabaseConnection,
-                _context: &Self::Context,
+                #context_param: &Self::Context,
                 id: <#model_path as ::mvc::MvcEntity>::PrimaryKeyType,
             ) -> Result<Self, ::mvc::HtmlError> {
                 use ::mvc::sea_orm::EntityTrait;

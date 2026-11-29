@@ -19,7 +19,7 @@ pub fn mvc(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-#[proc_macro_derive(MvcView, attributes(mvc_view))]
+#[proc_macro_derive(MvcView, attributes(mvc_view, mvc_context))]
 pub fn derive_mvc_view(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match codegen_views::expand_mvc_view(input) {
@@ -37,7 +37,7 @@ pub fn derive_mvc_list_view(input: TokenStream) -> TokenStream {
     }
 }
 
-#[proc_macro_derive(MvcEditor, attributes(mvc_editor, mvc_field))]
+#[proc_macro_derive(MvcEditor, attributes(mvc_editor, mvc_field, mvc_context))]
 pub fn derive_mvc_editor(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match codegen_editors::expand_mvc_editor(input) {

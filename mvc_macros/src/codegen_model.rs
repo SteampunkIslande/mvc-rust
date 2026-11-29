@@ -64,6 +64,7 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
         .take()
         .unwrap_or_else(|| format!("/api/{table_name}"));
     let guard = args.guard.take();
+    let write_guard = args.write_guard.take();
     let access = args.access.take();
     if access.is_some() && guard.is_none() {
         return Err(syn::Error::new_spanned(
@@ -485,6 +486,14 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
         })
         .unwrap_or_default();
 
+    let write_guard_param = write_guard
+        .as_ref()
+        .map(|guard| {
+            let guard = qualify_path(guard);
+            quote!(_mvc_write: #guard,)
+        })
+        .unwrap_or_default();
+
     let page_context = |enabled: bool| {
         if enabled {
             quote!(&_mvc_actor)
@@ -660,6 +669,7 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                     pub async fn create_json(
                         db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
                         #guard_param
+                        #write_guard_param
                         dto: ::mvc::rocket::serde::json::Json<super::#dto>,
                     ) -> Result<::mvc::rocket::serde::json::Json<super::#default_detail_view>, ::mvc::ApiError> {
                         #access
@@ -671,7 +681,7 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                         ).await?;
                         let created = <super::#default_detail_view as ::mvc::MvcViewDetail<super::Entity>>::load_detail(
                             db.inner(),
-                            &(),
+                            #create_context,
                             new_id,
                         ).await?;
                         Ok(::mvc::rocket::serde::json::Json(created))
@@ -756,6 +766,7 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                     pub async fn #post_fn(
                         db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
                         #guard_param
+                        #write_guard_param
                         id: MvcPrimaryKey,
                         dto: ::mvc::rocket::serde::json::Json<<super::#editor_type as ::mvc::MvcEditor<super::Entity>>::Dto>,
                     ) -> Result<::mvc::rocket::serde::json::Json<super::#default_detail_view>, ::mvc::ApiError> {
@@ -769,7 +780,7 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                         ).await?;
                         let updated = <super::#default_detail_view as ::mvc::MvcViewDetail<super::Entity>>::load_detail(
                             db.inner(),
-                            &(),
+                            #editor_context,
                             id,
                         ).await?;
                         Ok(::mvc::rocket::serde::json::Json(updated))
@@ -799,13 +810,47 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                     });
                 }
             }
-            RouteSpec::Destroy { check, delete } => {
+            RouteSpec::Destroy { check, delete, dto } => {
                 let check = qualify_check(check);
-                let delete_stmt = if let Some(delete) = delete {
-                    let delete = qualify_check(delete);
-                    quote! {
-                        (#delete)(db.inner(), id.clone()).await?;
-                    }
+                let dto_type = dto.as_ref().map(qualify_path);
+                let (html_attr, api_attr, dto_param, check_call, delete_call) =
+                    if let Some(dto_type) = dto_type {
+                        let check_call = quote! {
+                            (#check)(&*dto, db.inner(), id.clone()).await?;
+                        };
+                        let delete_call = delete.as_ref().map(|delete| {
+                            let delete = qualify_check(delete);
+                            quote! {
+                                (#delete)(&*dto, db.inner(), id.clone()).await?;
+                            }
+                        });
+                        (
+                            quote!(#[post("/<id>/delete", data = "<dto>")]),
+                            quote!(#[delete("/<id>", data = "<dto>")]),
+                            quote! {, dto: ::mvc::rocket::serde::json::Json<#dto_type>},
+                            check_call,
+                            delete_call,
+                        )
+                    } else {
+                        let check_call = quote! {
+                            (#check)(db.inner(), id.clone()).await?;
+                        };
+                        let delete_call = delete.as_ref().map(|delete| {
+                            let delete = qualify_check(delete);
+                            quote! {
+                                (#delete)(db.inner(), id.clone()).await?;
+                            }
+                        });
+                        (
+                            quote!(#[post("/<id>/delete")]),
+                            quote!(#[delete("/<id>")]),
+                            quote!(),
+                            check_call,
+                            delete_call,
+                        )
+                    };
+                let delete_stmt = if let Some(delete_call) = delete_call {
+                    delete_call
                 } else {
                     quote! {
                         use ::mvc::sea_orm::EntityTrait;
@@ -816,27 +861,31 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                 frontend_route_idents.push(format_ident!("destroy_html"));
                 api_route_idents.push(format_ident!("destroy_json"));
                 frontend_handlers.push(quote! {
-                    #[post("/<id>/delete")]
+                    #html_attr
                     pub async fn destroy_html(
                         db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
                         #guard_param
-                        id: MvcPrimaryKey,
+                        #write_guard_param
+                        id: MvcPrimaryKey
+                        #dto_param,
                     ) -> Result<::mvc::rocket::response::Redirect, ::mvc::HtmlError> {
                         #access
-                        (#check)(db.inner(), id.clone()).await?;
+                        #check_call
                         #delete_stmt
                         Ok(::mvc::rocket::response::Redirect::to(#prefix))
                     }
                 });
                 api_handlers.push(quote! {
-                    #[delete("/<id>")]
+                    #api_attr
                     pub async fn destroy_json(
                         db: &::mvc::rocket::State<::mvc::sea_orm::DatabaseConnection>,
                         #guard_param
-                        id: MvcPrimaryKey,
+                        #write_guard_param
+                        id: MvcPrimaryKey
+                        #dto_param,
                     ) -> Result<::mvc::rocket::http::Status, ::mvc::ApiError> {
                         #access
-                        (#check)(db.inner(), id.clone()).await?;
+                        #check_call
                         #delete_stmt
                         Ok(::mvc::rocket::http::Status::NoContent)
                     }

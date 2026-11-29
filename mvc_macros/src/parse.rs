@@ -59,6 +59,7 @@ pub enum RouteSpec {
     Destroy {
         check: Expr,
         delete: Option<Expr>,
+        dto: Option<Path>,
     },
     Custom {
         path: String,
@@ -199,6 +200,7 @@ impl Parse for RouteSpec {
             "destroy" => {
                 let mut check = None;
                 let mut delete = None;
+                let mut dto = None;
                 while !content.is_empty() {
                     let key: Ident = content.parse()?;
                     content.parse::<Token![=]>()?;
@@ -206,8 +208,13 @@ impl Parse for RouteSpec {
                         check = Some(content.parse()?);
                     } else if key == "delete" {
                         delete = Some(content.parse()?);
+                    } else if key == "dto" {
+                        dto = Some(content.parse()?);
                     } else {
-                        return Err(syn::Error::new(key.span(), "Attendu `check` ou `delete`"));
+                        return Err(syn::Error::new(
+                            key.span(),
+                            "Attendu `check`, `delete` ou `dto`",
+                        ));
                     }
                     if content.peek(Token![,]) {
                         content.parse::<Token![,]>()?;
@@ -218,6 +225,7 @@ impl Parse for RouteSpec {
                 Ok(Self::Destroy {
                     check: check.ok_or_else(|| syn::Error::new(kind.span(), "`check` manquant"))?,
                     delete,
+                    dto,
                 })
             }
             "custom" => {
@@ -276,6 +284,7 @@ pub struct MvcArgs {
     pub prefix: Option<String>,
     pub api_prefix: Option<String>,
     pub guard: Option<Path>,
+    pub write_guard: Option<Path>,
     pub access: Option<Path>,
     pub editors: Vec<NamedFieldsSpec>,
     pub views: Vec<NamedFieldsSpec>,
@@ -299,6 +308,10 @@ impl Parse for MvcArgs {
                 "guard" => {
                     input.parse::<Token![=]>()?;
                     args.guard = Some(input.parse::<Path>()?);
+                }
+                "write_guard" => {
+                    input.parse::<Token![=]>()?;
+                    args.write_guard = Some(input.parse::<Path>()?);
                 }
                 "access" => {
                     input.parse::<Token![=]>()?;
@@ -330,7 +343,7 @@ impl Parse for MvcArgs {
                 _ => {
                     return Err(syn::Error::new(
                         key.span(),
-                        "Paramètre `#[mvc]` inconnu (attendu: prefix, api_prefix, guard, access, editors, views, routes)",
+                        "Paramètre `#[mvc]` inconnu (attendu: prefix, api_prefix, guard, write_guard, access, editors, views, routes)",
                     ));
                 }
             }

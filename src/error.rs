@@ -94,6 +94,18 @@ pub struct HtmlError {
     pub message: String,
 }
 
+/// Optional application renderer for errors produced by generated HTML routes.
+pub type HtmlErrorRenderer = fn(Status, &str) -> Option<String>;
+
+static HTML_ERROR_RENDERER: std::sync::OnceLock<HtmlErrorRenderer> = std::sync::OnceLock::new();
+
+/// Installs the application-specific error page renderer.
+///
+/// The first call wins. Return `None` to fall back to the built-in bare page.
+pub fn set_html_error_renderer(renderer: HtmlErrorRenderer) {
+    let _ = HTML_ERROR_RENDERER.set(renderer);
+}
+
 impl HtmlError {
     pub fn render<T: crate::askama::Template>(
         template: T,
@@ -148,11 +160,16 @@ impl From<sea_orm::DbErr> for HtmlError {
 
 impl<'r> Responder<'r, 'static> for HtmlError {
     fn respond_to(self, _request: &'r Request<'_>) -> response::Result<'static> {
-        let message = escape_html(&self.message);
-        let html = format!(
-            "<!doctype html><html><body><h1>{}</h1><p>{}</p></body></html>",
-            self.status.code, message
-        );
+        let html = HTML_ERROR_RENDERER
+            .get()
+            .and_then(|renderer| renderer(self.status, &self.message))
+            .unwrap_or_else(|| {
+                let message = escape_html(&self.message);
+                format!(
+                    "<!doctype html><html><body><h1>{}</h1><p>{}</p></body></html>",
+                    self.status.code, message
+                )
+            });
         Response::build()
             .status(self.status)
             .header(ContentType::HTML)

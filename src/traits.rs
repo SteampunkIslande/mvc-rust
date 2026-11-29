@@ -61,6 +61,14 @@ pub trait MvcLabeledModel {
     fn mvc_label(&self) -> String;
 }
 
+/// Builds a view or editor field from the request context.
+///
+/// Mark a field with `#[mvc_context]` and set `context = ...` on
+/// `#[mvc_view]`/`#[mvc_editor]` to inject it from the route guard.
+pub trait MvcContextValue<Context> {
+    fn from_context(context: &Context) -> Self;
+}
+
 #[async_trait]
 pub trait MvcViewDetail<Entity: MvcEntity>: Sized + Serialize + Send {
     /// Request context injected by `show(view = ..., context = true)`.

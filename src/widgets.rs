@@ -9,10 +9,26 @@ pub struct SelectOption<T> {
     pub selected: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelationBadge<T> {
-    pub id: T,
-    pub label: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cardinality {
+    Single,
+    Multi,
+}
+
+impl Cardinality {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Multi => "multi",
+        }
+    }
+
+    pub fn input_type(self) -> &'static str {
+        match self {
+            Self::Single => "radio",
+            Self::Multi => "checkbox",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,19 +38,16 @@ pub struct Page<T> {
     pub page_size: u64,
     pub total_items: u64,
     pub total_pages: u64,
-    /// Serialized filters, excluding pagination, used to keep the query string
-    /// when building pagination links. Not part of the JSON payload.
     #[serde(skip)]
     pub query: String,
 }
 
 impl<T> Page<T> {
-    /// URL query string for `page`, preserving the active filters.
     pub fn page_url(&self, page: u64) -> String {
         if self.query.is_empty() {
             format!("?page={page}")
         } else {
-            format!("?{}&page={page}", self.query)
+            format!("?{}&page={}", self.query, page)
         }
     }
 }
@@ -68,56 +81,33 @@ impl<T: Display + Serialize> Editable<T> {
 }
 
 #[derive(Debug, Clone, Serialize, Template)]
-#[template(path = "partial/select_combo.html.j2")]
-pub struct ComboSelect<T: Display + PartialEq + Serialize> {
-    pub fk_name: &'static str,
-    pub value_kind: &'static str,
-    pub current: T,
-    pub initial_json: String,
-    pub options: Vec<SelectOption<T>>,
-}
-
-impl<T: Display + PartialEq + Serialize> ComboSelect<T> {
-    pub fn new(
-        fk_name: &'static str,
-        value_kind: &'static str,
-        current: T,
-        options: Vec<SelectOption<T>>,
-    ) -> Self {
-        let initial_json = serde_json::to_string(&current).unwrap_or_else(|_| "null".to_owned());
-        Self {
-            fk_name,
-            value_kind,
-            current,
-            initial_json,
-            options,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Template)]
-#[template(path = "partial/paginated_select.html.j2")]
-pub struct MultiPaginatedSelect<T: Display + PartialEq + Serialize> {
+#[template(path = "partial/relation_picker.html.j2")]
+pub struct RelationPicker<T: Display + PartialEq + Serialize, const MULTI: bool = false> {
     pub field_name: &'static str,
     pub field_key: &'static str,
+    pub cardinality: &'static str,
+    pub input_type: &'static str,
     pub value_kind: &'static str,
     pub lookup_base_url: String,
+    pub query: String,
     pub page: u64,
     pub page_count: u64,
     pub total_count: u64,
     pub page_size: u64,
     pub selected_ids: Vec<T>,
     pub initial_json: String,
+    pub selected_json: String,
     pub items: Vec<SelectOption<T>>,
 }
 
-impl<T: Display + PartialEq + Serialize> MultiPaginatedSelect<T> {
+impl<T: Display + PartialEq + Serialize, const MULTI: bool> RelationPicker<T, MULTI> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         field_name: &'static str,
         field_key: &'static str,
         value_kind: &'static str,
         lookup_base_url: String,
+        query: String,
         page: u64,
         page_size: u64,
         total_count: u64,
@@ -130,18 +120,37 @@ impl<T: Display + PartialEq + Serialize> MultiPaginatedSelect<T> {
         } else {
             total_count.div_ceil(page_size)
         };
-        let initial_json = serde_json::to_string(&selected_ids).unwrap_or_else(|_| "[]".to_owned());
+        let cardinality = if MULTI {
+            Cardinality::Multi
+        } else {
+            Cardinality::Single
+        };
+        let initial_json = match cardinality {
+            Cardinality::Single => selected_ids
+                .first()
+                .and_then(|id| serde_json::to_string(id).ok())
+                .unwrap_or_else(|| "null".to_owned()),
+            Cardinality::Multi => {
+                serde_json::to_string(&selected_ids).unwrap_or_else(|_| "[]".to_owned())
+            }
+        };
+        let selected_json =
+            serde_json::to_string(&selected_ids).unwrap_or_else(|_| "[]".to_owned());
         Self {
             field_name,
             field_key,
+            cardinality: cardinality.key(),
+            input_type: cardinality.input_type(),
             value_kind,
             lookup_base_url,
+            query,
             page: page.max(1),
             page_count,
             total_count,
             page_size,
             selected_ids,
             initial_json,
+            selected_json,
             items,
         }
     }

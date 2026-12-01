@@ -117,8 +117,8 @@ pub mod widgets {
     pub struct WidgetEditor {
         pub id: u32,
         pub name: Editable<String>,
-        pub category: ComboSelect<i32>,
-        pub tags: MultiPaginatedSelect<String>,
+        pub category: RelationPicker<i32>,
+        pub tags: RelationPicker<String, true>,
     }
 
     #[derive(Deserialize, MvcCreateDto)]

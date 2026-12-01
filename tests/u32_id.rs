@@ -120,8 +120,8 @@ pub mod widgets {
     pub struct WidgetEditor {
         pub id: u32,
         pub name: Editable<String>,
-        pub category: ComboSelect<u32>,
-        pub tags: MultiPaginatedSelect<u32>,
+        pub category: RelationPicker<u32>,
+        pub tags: RelationPicker<u32, true>,
     }
 
     #[derive(Deserialize, MvcCreateDto)]

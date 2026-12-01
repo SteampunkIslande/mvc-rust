@@ -1,0 +1,37 @@
+<fieldset
+  class="mvc-relation-picker"
+  data-mvc-picker
+  data-mvc-field="{{ field_key }}"
+  data-mvc-type="{{ cardinality }}"
+  data-mvc-value-kind="{{ value_kind }}"
+  data-mvc-initial='{{ initial_json }}'
+  data-mvc-selected='{{ selected_json }}'
+  data-mvc-lookup-url="{{ lookup_base_url }}"
+>
+  <legend>{{ field_name }} ({{ total_count }})</legend>
+  <input
+    type="search"
+    data-mvc-picker-search
+    placeholder="Rechercher"
+    value="{{ query }}"
+  />
+  <ul>
+    {% for opt in items %}
+    <li>
+      <label>
+        <input type="{{ input_type }}" name="{{ field_key }}" value="{{ opt.value }}" {% if opt.selected %}checked{% endif %} />
+        {{ opt.label }}
+      </label>
+    </li>
+    {% endfor %}
+  </ul>
+  <nav class="mvc-pagination">
+    {% if page > 1 %}
+    <button type="button" data-mvc-page="{{ page - 1 }}">Précédent</button>
+    {% endif %}
+    <span>Page {{ page }} / {{ page_count }}</span>
+    {% if page < page_count %}
+    <button type="button" data-mvc-page="{{ page + 1 }}">Suivant</button>
+    {% endif %}
+  </nav>
+</fieldset>

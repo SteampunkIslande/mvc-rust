@@ -472,6 +472,36 @@ pub fn detect_sea_orm_field(field: &Field) -> (bool, Option<RelationKind>) {
     (is_primary_key, None)
 }
 
+pub fn extract_relation_picker(ty: &Type) -> Option<(Type, bool)> {
+    let Type::Path(type_path) = ty else {
+        return None;
+    };
+    let segment = type_path.path.segments.last()?;
+    if segment.ident != "RelationPicker" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+        return None;
+    };
+    let inner = arguments.args.iter().find_map(|argument| {
+        if let syn::GenericArgument::Type(inner) = argument {
+            Some(inner.clone())
+        } else {
+            None
+        }
+    })?;
+    let multi = arguments.args.iter().any(|argument| {
+        matches!(
+            argument,
+            syn::GenericArgument::Const(syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Bool(value),
+                ..
+            })) if value.value
+        )
+    });
+    Some((inner, multi))
+}
+
 pub fn extract_generic_inner(ty: &Type, wrapper_name: &str) -> Option<Type> {
     if let Type::Path(type_path) = ty {
         let segment = type_path.path.segments.last()?;

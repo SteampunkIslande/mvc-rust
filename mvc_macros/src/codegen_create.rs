@@ -81,11 +81,15 @@ pub fn expand_mvc_create(input: DeriveInput) -> Result<TokenStream> {
             };
             let sync_fn = format_ident!("sync_rel_{relation_plural}");
             pivot_syncs.push(quote! {
-                #model_path::#sync_fn(&txn, inserted.id.clone(), &self.#field_ident).await?;
+                #model_path::#sync_fn(
+                    &txn,
+                    #model_path::mvc_primary_key_value(&inserted),
+                    &self.#field_ident,
+                ).await?;
             });
         } else {
             active_fields.push(quote! {
-                #field_ident: ActiveValue::Set(self.#field_ident),
+                active.#field_ident = ActiveValue::Set(self.#field_ident);
             });
         }
     }
@@ -104,13 +108,11 @@ pub fn expand_mvc_create(input: DeriveInput) -> Result<TokenStream> {
                 .await?;
                 use ::mvc::sea_orm::{ActiveModelTrait, ActiveValue, TransactionTrait};
                 let txn = db.begin().await?;
-                let active: #active_model_type = #active_model_type {
-                    id: ActiveValue::NotSet,
-                    #(#active_fields)*
-                };
+                let mut active: #active_model_type = Default::default();
+                #(#active_fields)*
                 let inserted = active.insert(&txn).await?;
                 #(#pivot_syncs)*
-                let inserted_id = inserted.id.clone();
+                let inserted_id = #model_path::mvc_primary_key_value(&inserted);
                 txn.commit().await?;
                 Ok(inserted_id)
             }

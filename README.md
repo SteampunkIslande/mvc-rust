@@ -189,7 +189,7 @@ An editor named `default` maps to `<ModelName>Editor`; any other editor name is 
 | `destroy(check = ..., delete = ..., dto = DeleteDto)`        | `DELETE /<id>` + `POST /<id>/delete` | JSON 204 + HTML redirect                   |
 | `custom(path = "...", page = ..., context = true)`           | `GET` at the given path with `<id>`  | HTML page                                  |
 
-All paths are relative to the bundle's `prefix` (HTML) or `api_prefix` (JSON). A named editor other than `default` lives at `/<id>/edit/<editor>`. Every `edit` route also emits a lookup endpoint (`GET /<id>/edit/lookup/<field>`) for each `has_many` relation, used by the paginated multi-select widget.
+All paths are relative to the bundle's `prefix` (HTML) or `api_prefix` (JSON). A named editor other than `default` lives at `/<id>/edit/<editor>`. Every `edit` route also emits a searchable, paginated lookup endpoint (`GET /<id>/edit/lookup/<field>?page=<page>&q=<query>`) for each `belongs_to` and `has_many` relation. Both relation kinds use the same `RelationPicker`.
 
 `destroy` runs `check(db, id)` then deletes the row. Pass `delete = my_delete` to replace the default `delete_by_id` with an atomic, domain-specific deletion. Add `dto = MyDeleteDto` when deletion needs a request body (for example an `expected_name` confirmation): both handlers then accept JSON and call `check(&dto, db, id)` / `delete(&dto, db, id)`. `create(page = MyCreatePage)` adds `GET /new`, rendered by `MvcCreatePage`; the page usually hosts a `data-mvc-mode="create"` form.
 
@@ -295,8 +295,8 @@ Entity fields can carry `#[mvc(...)]` metadata:
 
 | Attribute            | Applies to        | Purpose                                                                  |
 | -------------------- | ----------------- | ------------------------------------------------------------------------ |
-| `label = "..."`      | scalar / relation | Column used as the human-readable label; also marks the model as labeled |
-| `page_size = N`      | `has_many`        | Page size for the generated multi-select (default 20)                    |
+| `label = "..."`      | scalar / relation | Column used as the relation picker's display and search label |
+| `page_size = N`      | relation fields   | Page size for the generated relation picker (default 20)       |
 | `via_from = "..."`   | `has_many`        | Pivot column pointing at this entity                                     |
 | `via_to = "..."`     | `has_many`        | Pivot column pointing at the related entity                              |
 | `value_kind = "..."` | relation fields   | `"int"`, `"bool"`, or `"string"`; controls form value coercion           |
@@ -338,7 +338,7 @@ pub struct ArticleEditor {
 Generates:
 
 - `MvcEditor<Entity>` (`load_editor`), loading the model and building each widget.
-- A `<Editor>Dto` patch type with one `Patch<T>` field per editable field, named with the same key as its create-DTO counterpart: `<field>` for `Editable`, `<field>_id` for `ComboSelect`, and `<field>_ids` for `MultiPaginatedSelect`. It also provides its `MvcPatch<Entity>` impl (`apply`): validate, open a transaction, apply only the changed fields, write, sync many-to-many pivots, and commit. If `dto = ...` is supplied, the struct and `MvcPatch` impl are not generated, and you provide both.
+- A `<Editor>Dto` patch type with one `Patch<T>` field per editable field, named with the same key as its create-DTO counterpart: `<field>` for `Editable`, `<field>_id` for a single `RelationPicker`, and `<field>_ids` for a multi `RelationPicker`. It also provides its `MvcPatch<Entity>` impl (`apply`): validate, open a transaction, apply only the changed fields, write, sync many-to-many pivots, and commit. If `dto = ...` is supplied, the struct and `MvcPatch` impl are not generated, and you provide both.
 
 `#[mvc_editor(model = Model, context = MyContext)]` plus a `#[mvc_context]` field injects request context into the editor page without adding a DTO field.
 
@@ -346,11 +346,11 @@ Widget-to-form mapping:
 
 | Editor field type         | Generated DTO field | Behavior                                                                            |
 | ------------------------- | ------------------- | ----------------------------------------------------------------------------------- |
-| `Editable<T>`             | `<field>`           | Scalar input; `bool` -> checkbox, integers -> number, `body` -> textarea, else text |
-| `ComboSelect<T>`          | `<field>_id`        | Writes the foreign key `<field>_id`                                                 |
-| `MultiPaginatedSelect<T>` | `<field>_ids`       | Replaces pivot rows via `sync_rel_<field>`                                          |
+| `Editable<T>`               | `<field>`           | Scalar input; `bool` -> checkbox, integers -> number, `body` -> textarea, else text |
+| `RelationPicker<T>`         | `<field>_id`        | Searchable, paginated single relation; writes the foreign key `<field>_id`          |
+| `RelationPicker<T, true>`   | `<field>_ids`       | Searchable, paginated multiple relation; replaces pivot rows via `sync_rel_<field>` |
 
-Edit and create forms use the same JSON field names, so a widget can be reused unchanged in both modes. For a `categories: MultiPaginatedSelect<u32>` editor field, the edit DTO field is `category_ids`, matching `category_ids: Vec<u32>` on the create DTO.
+Edit and create forms use the same JSON field names, so a widget can be reused unchanged in both modes. For a `categories: RelationPicker<u32, true>` editor field, the edit DTO field is `category_ids`, matching `category_ids: Vec<u32>` on the create DTO.
 
 
 `MvcPatch` sends a `Patch::Null` for a required field as a validation error, and a `Patch::Null` for an optional field clears it.
@@ -375,19 +375,21 @@ Generates `MvcCreate<Entity>`: validates, opens a transaction, inserts the model
 `belongs_to`:
 
 - `load_rel_<field>(db, model)` -> target model
-- `batch_load_rel_<field>(db, models)` -> `HashMap<pk, target>`
-- `build_combo_<field>(db, current_fk)` -> `ComboSelect`
+- `batch_load_rel_<field>(db, models)` -> `Vec<Option<target>>` aligned with `models`
+- `build_picker_<field>(db, model_id, current_fk, page, search)` -> `RelationPicker<target_pk>`
 
 `has_many` (through a pivot entity):
 
 - `load_rel_<field>(db, model)` -> `Vec<target>`
-- `batch_load_rel_<field>(db, models)` -> `HashMap<pk, Vec<target>>`
-- `build_paginated_<field>(db, model_id, page)` -> `MultiPaginatedSelect`
-- `sync_rel_<field>(db, model_id, target_ids)` -> replaces the pivot rows inside a transaction
+- `batch_load_rel_<field>(db, models)` -> `Vec<Vec<target>>` aligned with `models`
+- `build_picker_<field>(db, model_id, page, search)` -> `RelationPicker<target_pk, true>`
+- `sync_rel_<field>(db, model_id, target_ids)` -> replaces the pivot rows inside one transaction with `delete_many` followed by `insert_many`
+
+Both helpers use SeaORM's native `LoaderTrait` for batch loading and `ModelTrait::find_related` for single-model loads. The related entity's primary key is read through `EntityTrait::PrimaryKey`; it does not need to be named `id`. When `#[mvc(label = "...")]` is present on the relation field, that column is used for display and search; otherwise the related primary key is shown.
+
+`#[mvc(label = "...")]` on a relation field also controls the lookup ordering and the search filter. Pagination defaults to 20 items and can be overridden with `#[mvc(page_size = ...)]`.
 
 Pivot naming is derived from the table and field when `#[sea_orm(via = "...")]` is absent: the pivot module defaults to `<singular_table>_<singular_field>` and the columns to `<singular_table>_id` / `<singular_field>_id`. Override them with `via_from` / `via_to`.
-
-If any non-relation field is marked `#[mvc(label = "...")]`, the model gets `MvcLabeledModel` and a `From<Model> for RelationBadge` impl, so labels render consistently in forms and badges.
 
 ## Partial updates
 
@@ -410,10 +412,11 @@ If any non-relation field is marked `#[mvc(label = "...")]`, the model gets `Mvc
 
 ## Widgets and client behavior
 
-- `Editable<T>`, `ComboSelect<T>`, and `MultiPaginatedSelect<T>` render Askama partials from `templates/partial/`. They emit their DTO field names directly (`title`, `author_id`, `category_ids`) with no mode-specific suffix.
-- `Page<T>` carries `items`, `page`, `page_size`, `total_items`, `total_pages`; `MultiPaginatedSelect` clamps invalid page sizes and computes page counts.
-- `SelectOption<T>` and `RelationBadge<T>` are the shared option/label shapes.
-- `CLIENT_SCRIPT` is an embedded progressive-enhancement script that intercepts submissions of `form[data-mvc-action]`, serializes `[data-mvc-field]` inputs, sends only changed fields as JSON (or the whole payload in `create` mode), and dispatches `mvc:error` on failure. It also keeps checkbox selections across paginated lookups and swaps the next page in place.
+- `Editable<T>` and `RelationPicker<T, MULTI>` render Askama partials from `templates/partial/`. They emit their DTO field names directly (`title`, `author_id`, `category_ids`) with no mode-specific suffix.
+- `RelationPicker<T>` is the single-cardinality form (radio inputs); `RelationPicker<T, true>` is the multi-cardinality form (checkboxes). Both render a search input, a paginated list, and the same lookup endpoint.
+- `Page<T>` carries `items`, `page`, `page_size`, `total_items`, `total_pages`; `RelationPicker` clamps invalid page sizes and computes page counts.
+- `SelectOption<T>` is the shared option shape.
+- `CLIENT_SCRIPT` is an embedded progressive-enhancement script that intercepts submissions of `form[data-mvc-action]`, serializes `[data-mvc-field]` inputs, sends only changed fields as JSON (or the whole payload in `create` or `destroy` mode), and dispatches `mvc:error` on failure. It also keeps relation selections across search and paginated lookups and swaps the next page in place.
 
 ### Error pages
 
@@ -447,7 +450,7 @@ mvc/
 │   ├── traits.rs       # MvcEntity, view/editor/create/patch traits
 │   ├── patch.rs        # Patch<T>, IntoActiveValue, ValidationErrors, MvcDtoCheck
 │   ├── routing.rs      # RouteBundle, inventory collection, mount_all
-│   ├── widgets.rs      # Editable, ComboSelect, MultiPaginatedSelect, Page, ...
+│   ├── widgets.rs      # Editable, RelationPicker, Page, ...
 │   ├── error.rs        # ApiError, HtmlError, Responder impls, escape_html
 │   └── main.rs
 ├── mvc_macros/
@@ -470,12 +473,11 @@ cargo build
 cargo test
 ```
 
-The test suite exercises macro expansion, route registration via `inventory`, patch semantics, paginated-select clamping, and HTML escaping.
+The test suite exercises macro expansion, route registration via `inventory`, patch semantics, relation-picker clamping, lookup routes, non-`id` primary keys, and HTML escaping.
 
 ## Limitations
 
 - Annotated structs must have named fields and cannot be generic.
-- The create and editor codegen special-case a primary key named `id`, and the generated relation helpers assume the related entity's primary key is `id`.
 - `MvcListView` generation requires exactly one `page` field; write the impl manually for richer list views.
 - A `list` route renders HTML through the `MvcListView` struct's own Askama template. The generated `<View>List` wrapper only renders escaped JSON and is not used by the list route itself.
 - Compile-time diagnostics from the macros are currently written in French.

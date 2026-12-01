@@ -190,12 +190,13 @@ fn custom_route_is_registered_in_frontend_bundle() {
 }
 
 #[test]
-fn paginated_select_clamps_invalid_page_sizes() {
-    let select = MultiPaginatedSelect::<i32>::new(
+fn relation_picker_clamps_invalid_page_sizes() {
+    let select = RelationPicker::<i32, true>::new(
         "categories",
         "category_ids",
         "int",
         "/articles/1/edit/lookup/categories".to_owned(),
+        String::new(),
         0,
         0,
         0,
@@ -215,10 +216,16 @@ fn widgets_emit_the_same_field_names_as_create_dtos() {
     assert!(rendered.contains(r#"data-mvc-field="title""#), "{rendered}");
     assert!(!rendered.contains("title_after"));
 
-    let combo = ComboSelect::new(
+    let combo = RelationPicker::<i32>::new(
+        "author_id",
         "author_id",
         "int",
-        3,
+        "/articles/1/edit/lookup/author".to_owned(),
+        String::new(),
+        1,
+        20,
+        1,
+        vec![3],
         vec![SelectOption {
             value: 3,
             label: "Ada".to_owned(),
@@ -226,14 +233,18 @@ fn widgets_emit_the_same_field_names_as_create_dtos() {
         }],
     );
     let rendered = combo.render().unwrap();
-    assert!(rendered.contains(r#"data-mvc-field="author_id""#));
+    assert!(
+        rendered.contains(r#"data-mvc-field="author_id""#),
+        "{rendered}"
+    );
     assert!(!rendered.contains("author_id_after"));
 
-    let select = MultiPaginatedSelect::<i32>::new(
+    let select = RelationPicker::<i32, true>::new(
         "categories",
         "category_ids",
         "int",
         "/articles/1/edit/lookup/categories".to_owned(),
+        String::new(),
         1,
         20,
         2,

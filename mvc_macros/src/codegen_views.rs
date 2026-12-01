@@ -187,7 +187,8 @@ pub fn expand_mvc_view(input: DeriveInput) -> Result<TokenStream> {
             });
             row_inits.push(quote! {
                 #field_ident: #map_ident
-                    .remove(&model.id)
+                    .get(__mvc_index)
+                    .cloned()
                     .unwrap_or_default()
                     .into_iter()
                     .map(Into::into)
@@ -197,7 +198,6 @@ pub fn expand_mvc_view(input: DeriveInput) -> Result<TokenStream> {
             let load_fn = format_ident!("load_rel_{}", field_ident);
             let batch_fn = format_ident!("batch_load_rel_{}", field_ident);
             let map_ident = format_ident!("__batch_{}", field_ident);
-            let fk_ident = format_ident!("{}_id", field_ident);
             detail_inits.push(quote! {
                 #field_ident: #model_path::#load_fn(db, &model).await?.into(),
             });
@@ -206,8 +206,9 @@ pub fn expand_mvc_view(input: DeriveInput) -> Result<TokenStream> {
             });
             row_inits.push(quote! {
                 #field_ident: #map_ident
-                    .get(&model.#fk_ident)
+                    .get(__mvc_index)
                     .cloned()
+                    .flatten()
                     .ok_or_else(|| ::mvc::ApiError::NotFound(format!(
                         "Relation {} manquante",
                         stringify!(#field_ident)
@@ -336,7 +337,7 @@ pub fn expand_mvc_view(input: DeriveInput) -> Result<TokenStream> {
                     let models = paginator.fetch_page(current_page - 1).await?;
                     #(#batch_preloads)*
                     let mut items = Vec::with_capacity(models.len());
-                    for model in &models {
+                    for (__mvc_index, model) in models.iter().enumerate() {
                         items.push(Self {
                             #(#row_inits)*
                         });

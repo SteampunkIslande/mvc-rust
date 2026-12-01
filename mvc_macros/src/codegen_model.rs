@@ -33,6 +33,32 @@ fn target_primary_key_type(target_entity: &syn::Type) -> TokenStream {
     }
 }
 
+#[derive(Clone)]
+struct PickerField {
+    field_ident: syn::Ident,
+    build_fn: syn::Ident,
+    fk_ident: Option<syn::Ident>,
+}
+
+fn target_primary_key_column(target_entity: &syn::Type) -> TokenStream {
+    quote! {
+        <<#target_entity as ::mvc::sea_orm::EntityTrait>::PrimaryKey as ::mvc::sea_orm::PrimaryKeyToColumn>::into_column(
+            <<#target_entity as ::mvc::sea_orm::EntityTrait>::PrimaryKey as ::mvc::sea_orm::Iterable>::iter()
+                .next()
+                .expect("related entity must have a primary key"),
+        )
+    }
+}
+
+fn target_primary_key_value(target_entity: &syn::Type) -> TokenStream {
+    let target_pk_ty = target_primary_key_type(target_entity);
+    quote! {
+        <#target_pk_ty as ::mvc::sea_orm::sea_query::FromValueTuple>::from_value_tuple(
+            ::mvc::sea_orm::ModelTrait::get_primary_key_value(&row),
+        )
+    }
+}
+
 pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Result<TokenStream> {
     if !item_struct.generics.params.is_empty() {
         return Err(syn::Error::new_spanned(
@@ -78,8 +104,7 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
     let mut field_tags = Vec::new();
     let mut field_meta_impls = Vec::new();
     let mut relation_helpers = Vec::new();
-    let mut labeled_field = None;
-    let mut has_many_fields = Vec::new();
+    let mut picker_fields = Vec::new();
 
     let fields = match &mut item_struct.fields {
         Fields::Named(named) => &mut named.named,
@@ -109,10 +134,6 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
             pk_ty = field_type.clone();
         }
 
-        if mvc_meta.label.is_some() && relation.is_none() {
-            labeled_field = Some(field_ident.clone());
-        }
-
         field_tags.push(quote! {
             #[allow(non_camel_case_types)]
             pub struct #field_ident;
@@ -134,26 +155,56 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                     syn::Error::new_spanned(&target_entity, "Chemin d'entité cible invalide")
                 })?;
                 let fk_ident = format_ident!("{from_col}");
-                let label_column = format_ident!(
-                    "{}",
-                    to_pascal_case(mvc_meta.label.as_deref().unwrap_or("id"))
-                );
-                let label_field = format_ident!("{}", mvc_meta.label.as_deref().unwrap_or("id"));
+                let label_field = mvc_meta
+                    .label
+                    .as_ref()
+                    .map(|label| format_ident!("{label}"));
+                let label_column = label_field
+                    .as_ref()
+                    .map(|field| format_ident!("{}", to_pascal_case(&field.to_string())));
                 let load_single_fn = format_ident!("load_rel_{}", field_ident);
                 let batch_load_fn = format_ident!("batch_load_rel_{}", field_ident);
-                let build_combo_fn = format_ident!("build_combo_{}", field_ident);
+                let build_picker_fn = format_ident!("build_picker_{}", field_ident);
                 let target_pk_ty = target_primary_key_type(&target_entity);
-                let combo_value_kind = mvc_meta.value_kind.clone().unwrap_or_else(|| {
+                let target_pk_column = target_primary_key_column(&target_entity);
+                let target_pk_value = target_primary_key_value(&target_entity);
+                let page_size = mvc_meta.page_size.unwrap_or(20).max(1);
+                let field_name = field_ident.to_string();
+                let field_key = format!("{}_id", field_ident);
+                let value_kind = mvc_meta.value_kind.clone().unwrap_or_else(|| {
                     field_types
                         .get(&from_col)
                         .map(|ty| value_kind_for_type(ty).to_owned())
                         .unwrap_or_else(|| "int".to_owned())
                 });
+                let pk_column_init = if label_field.is_none() {
+                    quote!(let pk_column = #target_pk_column;)
+                } else {
+                    quote!()
+                };
+                let (order_by, search_filter, label_expr) = match (&label_field, &label_column) {
+                    (Some(label_field), Some(label_column)) => (
+                        quote!(#target_module::Column::#label_column),
+                        quote!(#target_module::Column::#label_column.contains(search)),
+                        quote!(row.#label_field.to_string()),
+                    ),
+                    _ => (
+                        quote!(pk_column.clone()),
+                        quote!(pk_column.clone().contains(search)),
+                        quote!(id.to_string()),
+                    ),
+                };
 
                 field_meta_impls.push(quote! {
                     impl ::mvc::MvcFieldMeta<__mvc_fields::#field_ident> for Entity {
                         type Value = #target_module::Model;
                     }
+                });
+
+                picker_fields.push(PickerField {
+                    field_ident: field_ident.clone(),
+                    build_fn: build_picker_fn.clone(),
+                    fk_ident: Some(fk_ident.clone()),
                 });
 
                 relation_helpers.push(quote! {
@@ -162,8 +213,9 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                             db: &::mvc::sea_orm::DatabaseConnection,
                             model: &Model,
                         ) -> Result<#target_module::Model, ::mvc::ApiError> {
-                            use ::mvc::sea_orm::EntityTrait;
-                            #target_entity::find_by_id(model.#fk_ident.clone())
+                            use ::mvc::sea_orm::ModelTrait;
+                            model
+                                .find_related(#target_entity)
                                 .one(db)
                                 .await?
                                 .ok_or_else(|| ::mvc::ApiError::NotFound(format!(
@@ -175,41 +227,58 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                         pub async fn #batch_load_fn(
                             db: &::mvc::sea_orm::DatabaseConnection,
                             models: &[Model],
-                        ) -> Result<::std::collections::HashMap<#target_pk_ty, #target_module::Model>, ::mvc::ApiError> {
-                            use ::mvc::sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-                            let ids: Vec<_> = models.iter().map(|model| model.#fk_ident.clone()).collect();
-                            let related = #target_entity::find()
-                                .filter(#target_module::Column::Id.is_in(ids))
-                                .all(db)
-                                .await?;
-                            Ok(related.into_iter().map(|related| {
-                                let id = related.id.clone();
-                                (id, related)
-                            }).collect())
+                        ) -> Result<Vec<Option<#target_module::Model>>, ::mvc::ApiError> {
+                            use ::mvc::sea_orm::LoaderTrait;
+                            Ok(models.load_one(#target_entity, db).await?)
                         }
 
-                        pub async fn #build_combo_fn(
+                        pub async fn #build_picker_fn(
                             db: &::mvc::sea_orm::DatabaseConnection,
+                            model_id: #pk_ty,
                             current_fk: #target_pk_ty,
-                        ) -> Result<::mvc::ComboSelect<#target_pk_ty>, ::mvc::ApiError> {
-                            use ::mvc::sea_orm::{EntityTrait, QueryOrder};
-                            let rows = #target_entity::find()
-                                .order_by_asc(#target_module::Column::#label_column)
-                                .all(db)
-                                .await?;
-                            let options = rows
+                            page: u64,
+                            search: &str,
+                        ) -> Result<::mvc::RelationPicker<#target_pk_ty>, ::mvc::ApiError> {
+                            use ::mvc::sea_orm::{EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
+                            let current_page = page.max(1);
+                            #pk_column_init
+                            let mut query = #target_entity::find();
+                            if !search.is_empty() {
+                                query = query.filter(#search_filter);
+                            }
+                            let paginator = query
+                                .order_by_asc(#order_by)
+                                .paginate(db, #page_size);
+                            let total_count = paginator.num_items().await?;
+                            let rows = paginator.fetch_page(current_page - 1).await?;
+                            let items = rows
                                 .into_iter()
-                                .map(|row| ::mvc::SelectOption {
-                                    selected: row.id == current_fk,
-                                    value: row.id,
-                                    label: row.#label_field.to_string(),
+                                .map(|row| {
+                                    let id = #target_pk_value;
+                                    ::mvc::SelectOption {
+                                        selected: id == current_fk,
+                                        value: id.clone(),
+                                        label: #label_expr,
+                                    }
                                 })
                                 .collect();
-                            Ok(::mvc::ComboSelect::new(
-                                #from_col,
-                                #combo_value_kind,
-                                current_fk,
-                                options,
+                            let lookup_url = format!(
+                                "{}/{}/edit/lookup/{}",
+                                #prefix,
+                                model_id,
+                                #field_name,
+                            );
+                            Ok(::mvc::RelationPicker::new(
+                                #field_name,
+                                #field_key,
+                                #value_kind,
+                                lookup_url,
+                                search.to_owned(),
+                                current_page,
+                                #page_size,
+                                total_count,
+                                vec![current_fk],
+                                items,
                             ))
                         }
                     }
@@ -246,29 +315,55 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                 );
                 let via_from_column =
                     format_ident!("{}", to_pascal_case(&via_from_col.to_string()));
-                let label_column = format_ident!(
-                    "{}",
-                    to_pascal_case(mvc_meta.label.as_deref().unwrap_or("id"))
-                );
-                let label_field = format_ident!("{}", mvc_meta.label.as_deref().unwrap_or("id"));
+                let label_field = mvc_meta
+                    .label
+                    .as_ref()
+                    .map(|label| format_ident!("{label}"));
+                let label_column = label_field
+                    .as_ref()
+                    .map(|field| format_ident!("{}", to_pascal_case(&field.to_string())));
                 let page_size = mvc_meta.page_size.unwrap_or(20).max(1);
                 let field_name = field_ident.to_string();
                 let field_key = format!("{}_ids", singularize(&field_name));
                 let load_single_fn = format_ident!("load_rel_{}", field_ident);
                 let batch_load_fn = format_ident!("batch_load_rel_{}", field_ident);
-                let build_paginated_fn = format_ident!("build_paginated_{}", field_ident);
+                let build_picker_fn = format_ident!("build_picker_{}", field_ident);
                 let sync_rel_fn = format_ident!("sync_rel_{}", field_ident);
                 let target_pk_ty = target_primary_key_type(&target_entity);
-                let multi_value_kind = mvc_meta
+                let target_pk_column = target_primary_key_column(&target_entity);
+                let target_pk_value = target_primary_key_value(&target_entity);
+                let value_kind = mvc_meta
                     .value_kind
                     .clone()
                     .unwrap_or_else(|| "int".to_owned());
+                let pk_column_init = if label_field.is_none() {
+                    quote!(let pk_column = #target_pk_column;)
+                } else {
+                    quote!()
+                };
+                let (order_by, search_filter, label_expr) = match (&label_field, &label_column) {
+                    (Some(label_field), Some(label_column)) => (
+                        quote!(#target_module::Column::#label_column),
+                        quote!(#target_module::Column::#label_column.contains(search)),
+                        quote!(row.#label_field.to_string()),
+                    ),
+                    _ => (
+                        quote!(pk_column.clone()),
+                        quote!(pk_column.clone().contains(search)),
+                        quote!(id.to_string()),
+                    ),
+                };
 
-                has_many_fields.push((field_ident.clone(), build_paginated_fn.clone()));
                 field_meta_impls.push(quote! {
                     impl ::mvc::MvcFieldMeta<__mvc_fields::#field_ident> for Entity {
                         type Value = Vec<#target_module::Model>;
                     }
+                });
+
+                picker_fields.push(PickerField {
+                    field_ident: field_ident.clone(),
+                    build_fn: build_picker_fn.clone(),
+                    fk_ident: None,
                 });
 
                 relation_helpers.push(quote! {
@@ -277,85 +372,72 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                             db: &::mvc::sea_orm::DatabaseConnection,
                             model: &Model,
                         ) -> Result<Vec<#target_module::Model>, ::mvc::ApiError> {
-                            use ::mvc::sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-                            let pivots = super::#via_module::Entity::find()
-                                .filter(super::#via_module::Column::#via_from_column.eq(model.#pk_ident.clone()))
-                                .all(db)
-                                .await?;
-                            let target_ids: Vec<_> = pivots.into_iter().map(|pivot| pivot.#via_to_col).collect();
-                            if target_ids.is_empty() {
-                                return Ok(Vec::new());
-                            }
-                            Ok(#target_entity::find()
-                                .filter(#target_module::Column::Id.is_in(target_ids))
-                                .all(db)
-                                .await?)
+                            use ::mvc::sea_orm::ModelTrait;
+                            Ok(model.find_related(#target_entity).all(db).await?)
                         }
 
                         pub async fn #batch_load_fn(
                             db: &::mvc::sea_orm::DatabaseConnection,
                             models: &[Model],
-                        ) -> Result<::std::collections::HashMap<#pk_ty, Vec<#target_module::Model>>, ::mvc::ApiError> {
-                            use ::mvc::sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-                            let model_ids: Vec<_> = models.iter().map(|model| model.#pk_ident.clone()).collect();
-                            let pivots = super::#via_module::Entity::find()
-                                .filter(super::#via_module::Column::#via_from_column.is_in(model_ids))
-                                .all(db)
-                                .await?;
-                            let target_ids: Vec<_> = pivots.iter().map(|pivot| pivot.#via_to_col.clone()).collect();
-                            let targets: ::std::collections::HashMap<_, _> = #target_entity::find()
-                                .filter(#target_module::Column::Id.is_in(target_ids))
-                                .all(db)
-                                .await?
-                                .into_iter()
-                                .map(|target| {
-                                    let id = target.id.clone();
-                                    (id, target)
-                                })
-                                .collect();
-                            let mut grouped: ::std::collections::HashMap<#pk_ty, Vec<#target_module::Model>> =
-                                ::std::collections::HashMap::new();
-                            for pivot in pivots {
-                                if let Some(target) = targets.get(&pivot.#via_to_col) {
-                                    grouped.entry(pivot.#via_from_col).or_default().push(target.clone());
-                                }
-                            }
-                            Ok(grouped)
+                        ) -> Result<Vec<Vec<#target_module::Model>>, ::mvc::ApiError> {
+                            use ::mvc::sea_orm::LoaderTrait;
+                            Ok(models.load_many(#target_entity, db).await?)
                         }
 
-                        pub async fn #build_paginated_fn(
+                        pub async fn #build_picker_fn(
                             db: &::mvc::sea_orm::DatabaseConnection,
                             model_id: #pk_ty,
                             page: u64,
-                        ) -> Result<::mvc::MultiPaginatedSelect<#target_pk_ty>, ::mvc::ApiError> {
-                            use ::mvc::sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
+                            search: &str,
+                        ) -> Result<::mvc::RelationPicker<#target_pk_ty, true>, ::mvc::ApiError> {
+                            use ::mvc::sea_orm::{
+                                ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+                            };
                             let current_page = page.max(1);
-                            let selected_ids: Vec<_> = super::#via_module::Entity::find()
-                                .filter(super::#via_module::Column::#via_from_column.eq(model_id.clone()))
-                                .all(db)
-                                .await?
-                                .into_iter()
-                                .map(|pivot| pivot.#via_to_col)
-                                .collect();
-                            let paginator = #target_entity::find()
-                                .order_by_asc(#target_module::Column::#label_column)
+                            let selected_ids: Vec<#target_pk_ty> =
+                                super::#via_module::Entity::find()
+                                    .filter(
+                                        super::#via_module::Column::#via_from_column
+                                            .eq(model_id.clone()),
+                                    )
+                                    .all(db)
+                                    .await?
+                                    .into_iter()
+                                    .map(|pivot| pivot.#via_to_col)
+                                    .collect();
+                            #pk_column_init
+                            let mut query = #target_entity::find();
+                            if !search.is_empty() {
+                                query = query.filter(#search_filter);
+                            }
+                            let paginator = query
+                                .order_by_asc(#order_by)
                                 .paginate(db, #page_size);
                             let total_count = paginator.num_items().await?;
                             let rows = paginator.fetch_page(current_page - 1).await?;
                             let items = rows
                                 .into_iter()
-                                .map(|row| ::mvc::SelectOption {
-                                    selected: selected_ids.contains(&row.id),
-                                    value: row.id,
-                                    label: row.#label_field.to_string(),
+                                .map(|row| {
+                                    let id = #target_pk_value;
+                                    ::mvc::SelectOption {
+                                        selected: selected_ids.contains(&id),
+                                        value: id.clone(),
+                                        label: #label_expr,
+                                    }
                                 })
                                 .collect();
-                            let lookup_url = format!("{}/{}/edit/lookup/{}", #prefix, model_id, #field_name);
-                            Ok(::mvc::MultiPaginatedSelect::new(
+                            let lookup_url = format!(
+                                "{}/{}/edit/lookup/{}",
+                                #prefix,
+                                model_id,
+                                #field_name,
+                            );
+                            Ok(::mvc::RelationPicker::new(
                                 #field_name,
                                 #field_key,
-                                #multi_value_kind,
+                                #value_kind,
                                 lookup_url,
+                                search.to_owned(),
                                 current_page,
                                 #page_size,
                                 total_count,
@@ -371,16 +453,24 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                         ) -> Result<(), ::mvc::ApiError> {
                             use ::mvc::sea_orm::{ActiveValue, ColumnTrait, EntityTrait, QueryFilter};
                             super::#via_module::Entity::delete_many()
-                                .filter(super::#via_module::Column::#via_from_column.eq(model_id.clone()))
+                                .filter(
+                                    super::#via_module::Column::#via_from_column
+                                        .eq(model_id.clone()),
+                                )
                                 .exec(db)
                                 .await?;
-                            for target_id in target_ids.iter().cloned() {
-                                let pivot = super::#via_module::ActiveModel {
+                            if target_ids.is_empty() {
+                                return Ok(());
+                            }
+                            let rows: Vec<super::#via_module::ActiveModel> = target_ids
+                                .iter()
+                                .cloned()
+                                .map(|target_id| super::#via_module::ActiveModel {
                                     #via_from_col: ActiveValue::Set(model_id.clone()),
                                     #via_to_col: ActiveValue::Set(target_id),
-                                };
-                                super::#via_module::Entity::insert(pivot).exec(db).await?;
-                            }
+                                })
+                                .collect();
+                            super::#via_module::Entity::insert_many(rows).exec(db).await?;
                             Ok(())
                         }
                     }
@@ -787,12 +877,42 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                     }
                 });
 
-                for (field_ident, build_fn) in &has_many_fields {
+                for picker in &picker_fields {
+                    let field_ident = &picker.field_ident;
+                    let build_fn = &picker.build_fn;
                     if !registered_lookup_fields.insert(field_ident.to_string()) {
                         continue;
                     }
                     let lookup_fn = format_ident!("get_edit_{}_lookup_{}", editor, field_ident);
-                    let lookup_path = format!("/<id>/edit/lookup/{field_ident}?<page>");
+                    let lookup_path = format!("/<id>/edit/lookup/{field_ident}?<page>&<q>");
+                    let build_call = if let Some(fk_ident) = &picker.fk_ident {
+                        quote! {
+                            let model = <super::Entity as ::mvc::sea_orm::EntityTrait>::find_by_id(
+                                id.clone(),
+                            )
+                            .one(db.inner())
+                            .await?
+                            .ok_or_else(|| ::mvc::ApiError::NotFound(
+                                "Enregistrement introuvable".to_owned(),
+                            ))?;
+                            super::Entity::#build_fn(
+                                db.inner(),
+                                id,
+                                model.#fk_ident,
+                                page.unwrap_or(1),
+                                q.as_deref().unwrap_or(""),
+                            )
+                        }
+                    } else {
+                        quote! {
+                            super::Entity::#build_fn(
+                                db.inner(),
+                                id,
+                                page.unwrap_or(1),
+                                q.as_deref().unwrap_or(""),
+                            )
+                        }
+                    };
                     frontend_route_idents.push(lookup_fn.clone());
                     frontend_handlers.push(quote! {
                         #[get(#lookup_path)]
@@ -801,11 +921,11 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
                             #guard_param
                             id: MvcPrimaryKey,
                             page: Option<u64>,
+                            q: Option<String>,
                         ) -> Result<::mvc::rocket::response::content::RawHtml<String>, ::mvc::HtmlError> {
                             #access
-                            let select = super::Entity::#build_fn(db.inner(), id, page.unwrap_or(1))
-                                .await?;
-                            ::mvc::HtmlError::render(select)
+                            let picker = { #build_call }.await?;
+                            ::mvc::HtmlError::render(picker)
                         }
                     });
                 }
@@ -927,33 +1047,6 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
         }
     }
 
-    let labeled_impl = if let Some(label_field) = labeled_field {
-        quote! {
-            impl ::mvc::MvcLabeledModel for Model {
-                type Id = #pk_ty;
-
-                fn mvc_id(&self) -> Self::Id {
-                    self.#pk_ident.clone()
-                }
-
-                fn mvc_label(&self) -> String {
-                    self.#label_field.to_string()
-                }
-            }
-
-            impl From<Model> for ::mvc::RelationBadge<#pk_ty> {
-                fn from(model: Model) -> Self {
-                    Self {
-                        id: model.#pk_ident.clone(),
-                        label: model.#label_field.to_string(),
-                    }
-                }
-            }
-        }
-    } else {
-        quote! {}
-    };
-
     let route_bundle_submit = if !args.routes.is_empty() {
         quote! {
             pub mod __mvc_routes {
@@ -1020,9 +1113,14 @@ pub fn expand_mvc_model(mut args: MvcArgs, mut item_struct: ItemStruct) -> Resul
             }
         }
 
+        impl Entity {
+            pub fn mvc_primary_key_value(model: &Model) -> #pk_ty {
+                model.#pk_ident.clone()
+            }
+        }
+
         #(#field_meta_impls)*
         #(#relation_helpers)*
-        #labeled_impl
         #(#static_assertions)*
         #route_bundle_submit
     })

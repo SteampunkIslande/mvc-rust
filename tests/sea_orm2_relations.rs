@@ -149,8 +149,8 @@ pub mod books {
     pub struct BookEditor {
         pub id: i32,
         pub title: Editable<String>,
-        pub author: ComboSelect<i32>,
-        pub tags: MultiPaginatedSelect<i32>,
+        pub author: RelationPicker<i32>,
+        pub tags: RelationPicker<i32, true>,
     }
 
     #[derive(Deserialize, MvcCreateDto)]

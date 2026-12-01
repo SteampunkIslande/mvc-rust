@@ -54,13 +54,6 @@ pub trait MvcFieldMeta<FieldTag> {
     type Value;
 }
 
-pub trait MvcLabeledModel {
-    type Id: Clone + PartialEq + std::fmt::Display + Serialize;
-
-    fn mvc_id(&self) -> Self::Id;
-    fn mvc_label(&self) -> String;
-}
-
 /// Builds a view or editor field from the request context.
 ///
 /// Mark a field with `#[mvc_context]` and set `context = ...` on
